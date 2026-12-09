@@ -5,20 +5,37 @@
 //! `CheckDependencies`。高危业务方法（存储、应用、文件）在 P2/P4 追加，
 //! 且必须携带一次性授权。每个方法（包括只读方法）都会写 Helper 侧审计。
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::{Problem, codes};
+use ovonas_common::ids::{PoolId, RequestId};
 use ovonas_common::rpc::{
     CheckDependenciesParams, ConsumeTicketParams, GetNetworkInfoParams, GetServiceStatusParams,
-    GetSystemInfoParams, GetSystemMetricsParams, PingParams, Pong, Request, Response, RpcRequest,
-    RpcResult, TicketAccepted, TicketGrant, VerifyPasswordParams,
+    GetSystemInfoParams, GetSystemMetricsParams, OperationKind, PingParams, Pong, Request,
+    Response, RpcRequest, RpcResult, StorageCreatePoolParams, StorageDestroyPoolParams,
+    StorageImportPoolParams, StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
+    StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant,
+    TicketUse, VerifyPasswordParams, operation_digest, storage_pool_action_digest,
+    storage_pool_action_plan, storage_pool_destroy_digest, storage_pool_destroy_plan,
+    storage_pool_id_target, storage_pool_target, storage_wipe_digest, storage_wipe_plan,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
+use ovonas_storage::host::{HostFs, RealHost};
+use ovonas_storage::pool::{
+    CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, MountPlan, ScrubPlan, UnmountPlan, WipePlan,
+};
 
 use crate::audit::AuditLog;
+use crate::commands::{CommandExecutor, RealExecutor, validate_commands};
+use crate::storage::{
+    self, DEFAULT_TIMEOUT, PlannedOperation, SkipRules, WIPE_TIMEOUT, ensure_device_unlocked,
+    ensure_fs_uuid_present, ensure_mount_point_free, ensure_mount_point_present,
+    ensure_mounted_fs_matches,
+};
 use crate::throttle::{AuthThrottle, ThrottleDecision};
 
 /// Helper 进程内状态。
@@ -29,6 +46,31 @@ pub struct HelperState {
     /// 二次认证失败限流（与 Core 登录同参数，见 `[auth]`）。
     pub throttle: AuthThrottle,
     pub started_at: Instant,
+    /// 受控命令执行器：生产用 [`RealExecutor`]，测试注入 `RecordingExecutor`。
+    pub executor: Arc<dyn CommandExecutor>,
+    /// 只读宿主机视图：生产用 [`RealHost`]，测试注入内存 fixture。
+    pub host: Arc<dyn HostFs + Send + Sync>,
+}
+
+impl HelperState {
+    /// 生产环境的默认执行器与宿主机视图。
+    #[must_use]
+    pub fn with_system(
+        verifier: Arc<dyn PasswordVerifier>,
+        tickets: TicketSigner,
+        audit: AuditLog,
+        throttle: AuthThrottle,
+    ) -> Self {
+        Self {
+            verifier,
+            tickets,
+            audit,
+            throttle,
+            started_at: Instant::now(),
+            executor: Arc::new(RealExecutor::new()),
+            host: Arc::new(RealHost::new()),
+        }
+    }
 }
 
 impl std::fmt::Debug for HelperState {
@@ -60,6 +102,16 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::CheckDependencies(params) => {
             check_dependencies(&state, params, request_id).await
         }
+        RpcRequest::StorageListDevices(params) => {
+            list_storage_devices(&state, params, request_id).await
+        }
+        RpcRequest::StorageCreatePool(params) => create_pool(&state, params, request_id).await,
+        RpcRequest::StorageImportPool(params) => import_pool(&state, params, request_id).await,
+        RpcRequest::StorageMount(params) => mount_pool(&state, params, request_id).await,
+        RpcRequest::StorageUnmount(params) => unmount_pool(&state, params, request_id).await,
+        RpcRequest::StorageScrub(params) => scrub_pool(&state, params, request_id).await,
+        RpcRequest::StorageDestroyPool(params) => destroy_pool(&state, params, request_id).await,
+        RpcRequest::StorageWipeDevice(params) => wipe_device(&state, params, request_id).await,
     };
 
     match result {
@@ -341,4 +393,653 @@ fn consume_ticket(
             Err(problem)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// P2：存储（§4 / ADR-0013）
+//
+// 只读方法 `storage_list_devices` 不做授权；其余方法全部是"高危"：
+// 票据 → 独立重建计划 → 独立重扫设备与安全判定 → 命令白名单 → 顺序执行。
+//
+// 授权目标与摘要规则（与 Core / CLI 共用 `ovonas_common::rpc` 里的助手函数）：
+// * 创建/导入：`pool/<name>` + 计划 JSON；
+// * 挂载/卸载/scrub/销毁/删记录：池 UUID + `{"pool_id","action"}`（销毁多带 `name`）；
+// * 清空：稳定标识路径 + `{"stable_id","level"}`。
+// ---------------------------------------------------------------------------
+
+/// 高危操作的独立检查回调：返回本次执行需要跳过的步骤。
+type VerifyFn =
+    Box<dyn FnOnce(&storage::StorageScan, &dyn HostFs) -> Result<SkipRules, Problem> + Send>;
+
+fn storage_problem(error: ovonas_storage::Error) -> Problem {
+    Problem::new(error.code(), error.to_string())
+}
+
+/// 拒绝原因写审计，并原样返回给调用方（`Problem` 里不含令牌/密码）。
+fn deny_operation(
+    state: &HelperState,
+    request_id: RequestId,
+    planned: &PlannedOperation,
+    audit_id: ovonas_common::ids::AuditId,
+    reason: &str,
+    problem: Problem,
+) -> Problem {
+    storage::audit_result(
+        &state.audit,
+        request_id,
+        planned,
+        AuditOutcome::Denied,
+        serde_json::json!({
+            "audit_id": audit_id.to_string(),
+            "reason": reason,
+            "code": problem.code,
+            "detail": problem.detail,
+        }),
+    );
+    problem
+}
+
+/// 兼容用的额外授权候选（`(op, target, digest)`）。
+type Alternative = (OperationKind, String, String);
+
+async fn list_storage_devices(
+    state: &HelperState,
+    params: StorageListDevicesParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let include_smart = params.include_smart.unwrap_or(true);
+    match storage::list_devices(
+        state.host.as_ref(),
+        Arc::clone(&state.executor),
+        include_smart,
+    )
+    .await
+    {
+        Ok(list) => {
+            audit_rpc(
+                state,
+                request_id,
+                "storage_list_devices",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "devices": list.items.len() })),
+            );
+            Ok(RpcResult::StorageDevices(list))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "storage_list_devices",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn run_high_risk(
+    state: &HelperState,
+    request_id: RequestId,
+    declared: &TicketUse,
+    planned: PlannedOperation,
+    alternatives: Vec<Alternative>,
+    verify: VerifyFn,
+    probe_device: Option<String>,
+) -> Result<RpcResult, Problem> {
+    // 1. 先记录计划（摘要 + 目标 + 命令列表），任何拒绝都留痕。
+    let audit_id = storage::audit_plan(&state.audit, request_id, &planned, "plan");
+
+    let mut candidates: Vec<Alternative> =
+        vec![(planned.op, planned.target.clone(), planned.digest.clone())];
+    candidates.extend(alternatives);
+
+    // 2. 请求里声明的目标/摘要必须命中某个候选（防止 Core 与 Helper 规则漂移）。
+    if !candidates.iter().any(|(_, target, digest)| {
+        target == &declared.target && digest == &declared.operation_digest
+    }) {
+        let problem = Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "请求声明的目标或操作摘要与独立重建的计划不一致",
+        )
+        .with_detail(format!(
+            "计划目标 {}，声明目标 {}",
+            planned.target, declared.target
+        ));
+        return Err(deny_operation(
+            state,
+            request_id,
+            &planned,
+            audit_id,
+            "declared_mismatch",
+            problem,
+        ));
+    }
+
+    // 3. 校验并消费一次性授权（绑定 op / target / digest）。
+    //    校验失败不会消费票据，所以按候选顺序重试是安全的。
+    let mut ticket_error = None;
+    let mut matched = false;
+    for (op, target, digest) in &candidates {
+        match state
+            .tickets
+            .verify_and_consume(&declared.token, *op, target, digest, Utc::now())
+        {
+            Ok(_) => {
+                matched = true;
+                break;
+            }
+            Err(error) => {
+                if ticket_error.is_none() {
+                    ticket_error = Some(Problem::from(error));
+                }
+            }
+        }
+    }
+    if !matched {
+        let problem = ticket_error
+            .unwrap_or_else(|| Problem::new(codes::RPC_TICKET_INVALID, "一次性授权无效或已失效"));
+        return Err(deny_operation(
+            state,
+            request_id,
+            &planned,
+            audit_id,
+            "ticket_rejected",
+            problem,
+        ));
+    }
+
+    // 4. 独立重新扫描设备，重新做系统盘判定（不沿用 Core 的结论）。
+    let scan = match storage::scan(state.host.as_ref()) {
+        Ok(scan) => scan,
+        Err(problem) => {
+            return Err(deny_operation(
+                state,
+                request_id,
+                &planned,
+                audit_id,
+                "scan_failed",
+                problem,
+            ));
+        }
+    };
+    let skip = match verify(&scan, state.host.as_ref()) {
+        Ok(skip) => skip,
+        Err(problem) => {
+            return Err(deny_operation(
+                state,
+                request_id,
+                &planned,
+                audit_id,
+                "safety_rejected",
+                problem,
+            ));
+        }
+    };
+    let planned = planned.with_skip(skip);
+
+    // 5. 整批命令先过白名单，再执行：任何一条不合规都不会产生副作用。
+    if let Err(problem) = validate_commands(&planned.steps) {
+        return Err(deny_operation(
+            state,
+            request_id,
+            &planned,
+            audit_id,
+            "command_rejected",
+            problem,
+        ));
+    }
+
+    // 6. 顺序执行；任何一步失败立即停止。
+    let steps =
+        match storage::execute_plan(state.executor.as_ref(), &state.audit, request_id, &planned)
+            .await
+        {
+            Ok(steps) => steps,
+            Err(problem) => {
+                storage::audit_result(
+                    &state.audit,
+                    request_id,
+                    &planned,
+                    AuditOutcome::Failure,
+                    serde_json::json!({
+                        "audit_id": audit_id.to_string(),
+                        "code": problem.code,
+                        "detail": problem.detail,
+                    }),
+                );
+                return Err(problem);
+            }
+        };
+
+    // 7. 创建/导入后探测文件系统 UUID（失败不影响操作本身）。
+    let fs_uuid = match probe_device {
+        Some(device) => storage::probe_fs_uuid(state.executor.as_ref(), &device).await,
+        None => None,
+    };
+
+    storage::audit_result(
+        &state.audit,
+        request_id,
+        &planned,
+        AuditOutcome::Success,
+        serde_json::json!({
+            "audit_id": audit_id.to_string(),
+            "steps": steps.len(),
+            "fs_uuid": fs_uuid,
+        }),
+    );
+
+    Ok(RpcResult::StorageOperation(StorageOperationOutcome {
+        operation: planned.op.as_str().to_owned(),
+        target: planned.target.clone(),
+        plan_digest: planned.digest.clone(),
+        steps,
+        fs_uuid,
+        message: None,
+    }))
+}
+
+async fn create_pool(
+    state: &HelperState,
+    params: StorageCreatePoolParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let filesystem = storage::parse_filesystem(params.filesystem);
+    let devices = storage::parse_devices(&params.devices)?;
+    let profiles = storage::parse_profiles(
+        filesystem,
+        params.data_profile.as_deref(),
+        params.metadata_profile.as_deref(),
+    )?;
+    let plan = CreatePoolPlan::new(
+        params.name.trim(),
+        filesystem,
+        devices,
+        params.mount_path.as_str(),
+        profiles,
+    )
+    .map_err(storage_problem)?;
+
+    let target = storage_pool_target(&params.name);
+    let planned = PlannedOperation::new(
+        OperationKind::StoragePoolCreate,
+        target,
+        plan.plan_json.clone(),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "devices": plan.devices.iter().map(|device| device.as_path()).collect::<Vec<_>>(),
+        "mount_path": params.mount_path,
+    }));
+
+    let mount_path = params.mount_path.clone();
+    let members = plan.devices.clone();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        ensure_mount_point_free(scan, &mount_path)?;
+        for device in &members {
+            storage::ensure_destructive_target(scan, host, device)?;
+        }
+        Ok(SkipRules::default())
+    });
+    let probe = plan.devices.first().map(|device| device.as_path());
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        probe,
+    )
+    .await
+}
+
+async fn import_pool(
+    state: &HelperState,
+    params: StorageImportPoolParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let filesystem = storage::parse_filesystem(params.filesystem);
+    let devices = storage::parse_devices(&params.devices)?;
+    let profiles = storage::parse_profiles(
+        filesystem,
+        params.data_profile.as_deref(),
+        params.metadata_profile.as_deref(),
+    )?;
+    let plan = ImportPoolPlan::new(
+        params.name.trim(),
+        filesystem,
+        params.fs_uuid.trim(),
+        devices.clone(),
+        params.mount_path.as_str(),
+        profiles,
+    )
+    .map_err(storage_problem)?;
+
+    let target = storage_pool_target(&params.name);
+    let planned = PlannedOperation::new(
+        OperationKind::StoragePoolImport,
+        target.clone(),
+        plan.plan_json.clone(),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "devices": plan.devices.iter().map(|device| device.as_path()).collect::<Vec<_>>(),
+        "mount_path": params.mount_path,
+        "fs_uuid": plan.fs_uuid,
+    }));
+
+    // 兼容：CLI 的 `storage import` 目前用 `storage.pool.create` 票据，且摘要来自
+    // `/storage/pools/plan`（创建计划）。同一个规格重建创建计划即可得到同样的摘要。
+    let mut alternatives: Vec<Alternative> = Vec::new();
+    if let Ok(create_plan) = CreatePoolPlan::new(
+        params.name.trim(),
+        filesystem,
+        devices.clone(),
+        params.mount_path.as_str(),
+        profiles,
+    ) {
+        alternatives.push((
+            OperationKind::StoragePoolCreate,
+            target,
+            operation_digest(
+                OperationKind::StoragePoolCreate,
+                &storage_pool_target(&params.name),
+                &create_plan.plan_json,
+            ),
+        ));
+    }
+
+    let mount_path = params.mount_path.clone();
+    let members = plan.devices.clone();
+    let fs_uuid = plan.fs_uuid.clone();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        ensure_mount_point_free(scan, &mount_path)?;
+        // 独立确认"已有文件系统 UUID"确实在所选设备上：Core 不能在授权后换一个 UUID。
+        ensure_fs_uuid_present(scan, host, &members, &fs_uuid)?;
+        for device in &members {
+            ensure_device_unlocked(scan, host, device)?;
+        }
+        Ok(SkipRules::default())
+    });
+    let probe = plan.devices.first().map(|device| device.as_path());
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        alternatives,
+        verify,
+        probe,
+    )
+    .await
+}
+
+async fn mount_pool(
+    state: &HelperState,
+    params: StorageMountParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let filesystem = storage::parse_filesystem(params.filesystem);
+    let devices = storage::parse_devices(&params.devices)?;
+    let plan = MountPlan::new(
+        params.fs_uuid.trim(),
+        filesystem,
+        params.mount_path.as_str(),
+    )
+    .map_err(storage_problem)?;
+
+    let planned = PlannedOperation::new(
+        OperationKind::Mount,
+        storage_pool_id_target(&params.pool_id),
+        storage_pool_action_plan(&params.pool_id, OperationKind::Mount.as_str()),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "mount_path": params.mount_path,
+        "fs_uuid": plan.fs_uuid,
+    }));
+    debug_assert_eq!(
+        planned.digest,
+        storage_pool_action_digest(OperationKind::Mount, &params.pool_id)
+    );
+
+    let mount_path = params.mount_path.clone();
+    let fs_uuid = plan.fs_uuid.clone();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        ensure_mount_point_free(scan, &mount_path)?;
+        ensure_fs_uuid_present(scan, host, &devices, &fs_uuid)?;
+        for device in &devices {
+            ensure_device_unlocked(scan, host, device)?;
+        }
+        Ok(SkipRules::default())
+    });
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
+}
+
+async fn unmount_pool(
+    state: &HelperState,
+    params: StorageUnmountParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let plan = UnmountPlan::from_mount(params.pool_name.trim(), params.mount_path.as_str())
+        .map_err(storage_problem)?;
+    let planned = PlannedOperation::new(
+        OperationKind::Unmount,
+        storage_pool_id_target(&params.pool_id),
+        storage_pool_action_plan(&params.pool_id, OperationKind::Unmount.as_str()),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "mount_path": params.mount_path,
+        "fs_uuid": params.fs_uuid,
+    }));
+
+    let mount_path = params.mount_path.clone();
+    let fs_uuid = params.fs_uuid.trim().to_owned();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        let entry = ensure_mount_point_present(scan, &mount_path)?;
+        ensure_mounted_fs_matches(host, entry, &fs_uuid, &mount_path)?;
+        Ok(SkipRules::default())
+    });
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
+}
+
+async fn scrub_pool(
+    state: &HelperState,
+    params: StorageScrubParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let plan = ScrubPlan::new(params.fs_uuid.trim(), params.mount_path.as_str())
+        .map_err(storage_problem)?;
+    let planned = PlannedOperation::new(
+        OperationKind::FilesystemCheck,
+        storage_pool_id_target(&params.pool_id),
+        storage_pool_action_plan(&params.pool_id, OperationKind::FilesystemCheck.as_str()),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "mount_path": params.mount_path,
+        "fs_uuid": plan.fs_uuid,
+    }));
+
+    let mount_path = params.mount_path.clone();
+    let fs_uuid = plan.fs_uuid().to_owned();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        let entry = ensure_mount_point_present(scan, &mount_path)?;
+        ensure_mounted_fs_matches(host, entry, &fs_uuid, &mount_path)?;
+        if entry.fs_type != "btrfs" {
+            return Err(Problem::new(codes::VALIDATION, "scrub 只支持 Btrfs 存储池")
+                .with_detail(format!("{} 上是 {}", mount_path, entry.fs_type)));
+        }
+        Ok(SkipRules::default())
+    });
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
+}
+
+async fn destroy_pool(
+    state: &HelperState,
+    params: StorageDestroyPoolParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let pool_id = PoolId::from_str(params.pool_id.trim()).map_err(|_| {
+        Problem::new(codes::VALIDATION, "pool_id 不是合法的 UUID")
+            .with_detail(params.pool_id.clone())
+    })?;
+    let filesystem = storage::parse_filesystem(params.filesystem);
+    let devices = storage::parse_devices(&params.devices)?;
+    let plan = DestroyPoolPlan::from_parts(
+        pool_id,
+        params.name.trim(),
+        filesystem,
+        params.fs_uuid.trim(),
+        &devices,
+        std::path::Path::new(params.mount_path.trim()),
+    )
+    .map_err(storage_problem)?;
+
+    let planned = PlannedOperation::new(
+        OperationKind::StoragePoolDestroy,
+        storage_pool_id_target(&params.pool_id),
+        storage_pool_destroy_plan(&params.pool_id, &params.name),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "mount_path": params.mount_path,
+        "fs_uuid": params.fs_uuid,
+        "devices": plan.devices.iter().map(|device| device.as_path()).collect::<Vec<_>>(),
+    }));
+    debug_assert_eq!(
+        planned.digest,
+        storage_pool_destroy_digest(&params.pool_id, &params.name)
+    );
+
+    let mount_path = params.mount_path.clone();
+    let fs_uuid = params.fs_uuid.trim().to_owned();
+    let members = plan.devices.clone();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        // 已挂载时必须确认挂的是同一个文件系统，避免误卸别人的挂载。
+        if scan.mount_at(&mount_path).is_some() {
+            let entry = ensure_mount_point_present(scan, &mount_path)?;
+            ensure_mounted_fs_matches(host, entry, &fs_uuid, &mount_path)?;
+        }
+        // 成员缺失时跳过它的 wipefs（不能对已经不存在的设备执行命令）。
+        let mut missing = std::collections::BTreeSet::new();
+        for device in &members {
+            if scan.find_device(host, device).is_none() {
+                missing.insert(device.as_path());
+            } else {
+                storage::ensure_destructive_target(scan, host, device)?;
+            }
+        }
+        Ok(SkipRules {
+            missing_devices: missing,
+            skip_unmount: scan.mount_at(&mount_path).is_none(),
+        })
+    });
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
+}
+
+async fn wipe_device(
+    state: &HelperState,
+    params: StorageWipeDeviceParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let device = storage::parse_device(&params.device)?;
+    let level = storage::parse_wipe_level(&params.level)?;
+
+    // 完全清零需要 `dd`，不在 Helper 白名单内：宁可明确失败，也不新增
+    // "对任意块设备写零"的能力（见 `commands::ALLOWED_PROGRAMS`）。
+    if level.is_high_risk() {
+        return Err(Problem::new(
+            codes::STORAGE_UNSUPPORTED,
+            "完全清零（full_zero）尚未启用：Helper 白名单不含 dd",
+        )
+        .with_detail(
+            "请使用 level=signatures（wipefs 擦除签名）；完全清零待安全写零实现后再开放",
+        ));
+    }
+
+    let stable_id = params.device.as_path();
+    let plan = WipePlan::new(vec![device.clone()], level).map_err(storage_problem)?;
+    let planned = PlannedOperation::new(
+        OperationKind::DiskWipe,
+        stable_id.clone(),
+        storage_wipe_plan(&stable_id, &params.level),
+        plan.steps.clone(),
+        WIPE_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "device": stable_id,
+        "level": params.level,
+    }));
+    debug_assert_eq!(
+        planned.digest,
+        storage_wipe_digest(&stable_id, &params.level)
+    );
+
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        storage::ensure_destructive_target(scan, host, &device)?;
+        Ok(SkipRules::default())
+    });
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
 }

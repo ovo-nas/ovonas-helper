@@ -15,11 +15,13 @@ path = "src/main.rs"
 [dependencies]
 ovonas-common = { path = "../ovonas-common" }
 ovonas-rpc = { path = "../ovonas-rpc" }
+ovonas-storage = { path = "../ovonas-storage" }
 ovonas-pam = { path = "../ovonas-pam", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
+uuid = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

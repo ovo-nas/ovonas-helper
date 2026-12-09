@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use clap::Parser;
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
@@ -62,18 +61,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let audit = AuditLog::new(config.logging.audit_log.clone());
-    let state = Arc::new(HelperState {
-        verifier: build_verifier(&config),
+    let state = Arc::new(HelperState::with_system(
+        build_verifier(&config),
         tickets,
-        audit: audit.clone(),
-        throttle: AuthThrottle::new(
+        audit.clone(),
+        AuthThrottle::new(
             config.auth.login_max_failures,
             std::time::Duration::from_secs(
                 u64::try_from(config.auth.lockout_minutes.max(1)).unwrap_or(15) * 60,
             ),
         ),
-        started_at: Instant::now(),
-    });
+    ));
 
     tracing::info!(
         version = ovonas_common::VERSION,

@@ -22,6 +22,8 @@ fn state(dir: &std::path::Path) -> Arc<HelperState> {
         audit: AuditLog::new(dir.join("audit.log")),
         throttle: ovonas_helper::throttle::AuthThrottle::new(5, std::time::Duration::from_secs(60)),
         started_at: Instant::now(),
+        executor: Arc::new(ovonas_helper::commands::RealExecutor::new()),
+        host: Arc::new(ovonas_storage::host::RealHost::new()),
     })
 }
 
@@ -139,6 +141,8 @@ fn locked_state_with(max_failures: u32, dir: &std::path::Path) -> Arc<HelperStat
             std::time::Duration::from_secs(60),
         ),
         started_at: Instant::now(),
+        executor: Arc::new(ovonas_helper::commands::RealExecutor::new()),
+        host: Arc::new(ovonas_storage::host::RealHost::new()),
     })
 }
 

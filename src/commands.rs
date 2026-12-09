@@ -1,0 +1,954 @@
+//! 受控命令执行（ADR-0010 / §4.7）。
+//!
+//! Helper 只执行 `ovonas_storage` 构造出来的 [`CommandSpec`]（程序 + 参数），并且
+//! 在真正 `exec` 之前做**白名单校验**：
+//!
+//! * 程序名必须在编译期白名单 [`ALLOWED_PROGRAMS`] 内，不存在 `sh` / `bash` / `dd`；
+//! * 参数逐项检查：`/dev/*` 只能是稳定标识（`by-id` / `partuuid` / `uuid` / `mapper`），
+//!   裸路径只能是受控挂载点（绝对路径、无 `..`、不落在 `/proc` `/sys` `/dev` 等系统位置）；
+//! * 不使用 shell，参数原样作为 argv 传给进程；
+//! * 每条命令有超时，输出截断后才写审计。
+//!
+//! 执行器通过 [`CommandExecutor`] 注入 `HelperState`：生产环境用 [`RealExecutor`]，
+//! 测试用 [`RecordingExecutor`]，因此"分发 + 票据 + 安全检查"可以在没有真实磁盘、
+//! 不跑任何外部命令的情况下被完整测试。
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ovonas_common::error::{Problem, codes};
+use ovonas_storage::CommandSpec;
+
+/// 单条命令输出最多保留的字节数（保留尾部，异常原因通常在后半段）。
+pub const MAX_OUTPUT_BYTES: usize = 4096;
+
+/// 允许 Helper 执行的程序名（编译期白名单）。
+///
+/// 注意：完全清零需要 `dd`，**不在**本列表内。Helper 宁可让任务以
+/// `storage.operation_unsupported` 失败，也不新增"任意写块设备"的能力。
+pub const ALLOWED_PROGRAMS: &[&str] = &[
+    "mkfs.ext4",
+    "mkfs.btrfs",
+    "mount",
+    "umount",
+    "btrfs",
+    "wipefs",
+    "blkid",
+    "findmnt",
+    "smartctl",
+    "e2fsck",
+];
+
+/// 不允许出现在参数里的空白/控制字符（argv 原样传递，但仍拒绝明显的异常输入）。
+fn ensure_plain_token(arg: &str) -> Result<(), Problem> {
+    if arg.is_empty() {
+        return Err(rejected("参数不能为空"));
+    }
+    if arg.len() > 128 {
+        return Err(rejected(format!("参数过长（{} 字节）", arg.len())));
+    }
+    if arg
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0')
+    {
+        return Err(rejected(format!("参数包含空白或控制字符：{arg:?}")));
+    }
+    Ok(())
+}
+
+fn rejected(detail: impl Into<String>) -> Problem {
+    Problem::new(
+        codes::STORAGE_COMMAND_REJECTED,
+        "命令不在 Helper 白名单内或参数不合规",
+    )
+    .with_detail(detail)
+}
+
+/// 校验一个设备参数：必须是稳定标识，禁止 `/dev/sdX` 与 `/dev/zero`。
+fn ensure_device(arg: &str) -> Result<(), Problem> {
+    ensure_plain_token(arg)?;
+    use ovonas_storage::filesystem::{is_stable_device_spec, is_unstable_device_path};
+    if arg.contains("..") {
+        return Err(rejected(format!("设备路径不允许包含 ..：{arg}")));
+    }
+    if is_unstable_device_path(arg) || !is_stable_device_spec(arg) || !arg.starts_with("/dev/") {
+        return Err(rejected(format!(
+            "设备参数必须是 /dev/disk/by-id（或 partuuid/uuid/mapper）稳定标识：{arg}"
+        )));
+    }
+    Ok(())
+}
+
+/// 系统位置：即使绝对路径合法，也不允许作为挂载点。
+const RESERVED_PREFIXES: &[&str] = &[
+    "/proc", "/sys", "/dev", "/boot", "/efi", "/etc", "/usr", "/bin", "/sbin", "/lib", "/run",
+];
+
+/// 校验一个挂载点参数（"受控挂载点"）：绝对、规范化、非 `/`、不在系统位置。
+fn ensure_mount_point(arg: &str) -> Result<(), Problem> {
+    ensure_plain_token(arg)?;
+    if !arg.starts_with('/') {
+        return Err(rejected(format!("挂载点必须是绝对路径：{arg}")));
+    }
+    if arg == "/" {
+        return Err(rejected("拒绝对 / 执行存储操作"));
+    }
+    if arg.contains("..") || arg.ends_with('/') && arg.len() > 1 {
+        return Err(rejected(format!("挂载点不是规范路径：{arg}")));
+    }
+    for prefix in RESERVED_PREFIXES {
+        if arg == *prefix || arg.starts_with(&format!("{prefix}/")) {
+            return Err(rejected(format!(
+                "挂载点落在系统位置 {prefix}，Helper 拒绝执行：{arg}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 校验挂载源：`UUID=` / `PARTUUID=` / `LABEL=` 或稳定设备路径。
+fn ensure_mount_source(arg: &str) -> Result<(), Problem> {
+    ensure_plain_token(arg)?;
+    for prefix in ["UUID=", "PARTUUID=", "LABEL="] {
+        if let Some(rest) = arg.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return Err(rejected(format!("挂载源缺少取值：{arg}")));
+            }
+            if !rest
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            {
+                return Err(rejected(format!("挂载源含非法字符：{arg}")));
+            }
+            return Ok(());
+        }
+    }
+    ensure_device(arg)
+}
+
+fn is_flag(arg: &str) -> bool {
+    arg.starts_with('-')
+}
+
+/// 校验整条命令（程序 + 全部参数）。任何一项不合规都在执行前拒绝。
+pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
+    let program = spec.program.as_str();
+    if !ALLOWED_PROGRAMS.contains(&program) {
+        return Err(rejected(format!("程序 {program} 不在白名单内")));
+    }
+    match program {
+        "mkfs.ext4" => validate_mkfs_ext4(&spec.args),
+        "mkfs.btrfs" => validate_mkfs_btrfs(&spec.args),
+        "mount" => validate_mount(&spec.args),
+        "umount" => validate_umount(&spec.args),
+        "wipefs" => validate_wipefs(&spec.args),
+        "blkid" => validate_blkid(&spec.args),
+        "findmnt" => validate_findmnt(&spec.args),
+        "smartctl" => validate_smartctl(&spec.args),
+        "e2fsck" => validate_e2fsck(&spec.args),
+        "btrfs" => validate_btrfs(&spec.args),
+        other => Err(rejected(format!("程序 {other} 不在白名单内"))),
+    }
+}
+
+/// 校验整批命令；返回第一个不合规的位置。
+pub fn validate_commands(steps: &[CommandSpec]) -> Result<(), Problem> {
+    for (index, step) in steps.iter().enumerate() {
+        validate_command(step).map_err(|problem| {
+            let detail = problem
+                .detail
+                .clone()
+                .unwrap_or_else(|| problem.message.clone());
+            rejected(format!(
+                "第 {} 条命令（{}）被拒绝：{detail}",
+                index + 1,
+                step.to_display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_mkfs_ext4(args: &[String]) -> Result<(), Problem> {
+    let mut devices = 0usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-F" | "-q" => index += 1,
+            "-L" => {
+                let label = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("mkfs.ext4 -L 缺少卷标"))?;
+                ensure_plain_token(label)?;
+                index += 2;
+            }
+            other => {
+                ensure_device(other)?;
+                devices += 1;
+                index += 1;
+            }
+        }
+    }
+    if devices != 1 {
+        return Err(rejected(format!(
+            "mkfs.ext4 需要且仅需要 1 块设备，收到 {devices}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mkfs_btrfs(args: &[String]) -> Result<(), Problem> {
+    const PROFILES: &[&str] = &["single", "raid0", "raid1", "raid1c3", "raid1c4", "raid10"];
+    let mut devices = 0usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-f" => index += 1,
+            "-L" => {
+                let label = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("mkfs.btrfs -L 缺少卷标"))?;
+                ensure_plain_token(label)?;
+                index += 2;
+            }
+            "-d" | "-m" => {
+                let profile = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("mkfs.btrfs 缺少 profile 取值"))?;
+                if !PROFILES.contains(&profile.as_str()) {
+                    return Err(rejected(format!("不支持的 Btrfs profile：{profile}")));
+                }
+                index += 2;
+            }
+            other => {
+                ensure_device(other)?;
+                devices += 1;
+                index += 1;
+            }
+        }
+    }
+    if devices == 0 {
+        return Err(rejected("mkfs.btrfs 至少需要 1 块设备"));
+    }
+    Ok(())
+}
+
+fn validate_mount(args: &[String]) -> Result<(), Problem> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-t" => {
+                let fs = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("mount -t 缺少文件系统"))?;
+                if !matches!(fs.as_str(), "ext4" | "btrfs") {
+                    return Err(rejected(format!("不允许挂载文件系统类型 {fs}")));
+                }
+                index += 2;
+            }
+            "-o" => {
+                let options = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("mount -o 缺少挂载选项"))?;
+                ensure_plain_token(options)?;
+                if !options.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, ',' | '_' | '=' | '+' | '-')
+                }) {
+                    return Err(rejected(format!("挂载选项含非法字符：{options}")));
+                }
+                index += 2;
+            }
+            "-r" | "-w" => index += 1,
+            other if is_flag(other) => {
+                return Err(rejected(format!("mount 不允许的选项：{other}")));
+            }
+            other => {
+                positionals.push(other);
+                index += 1;
+            }
+        }
+    }
+    let [source, mount_point] = positionals.as_slice() else {
+        return Err(rejected(format!(
+            "mount 需要 1 个挂载源 + 1 个挂载点，收到 {} 个位置参数",
+            positionals.len()
+        )));
+    };
+    ensure_mount_source(source)?;
+    ensure_mount_point(mount_point)
+}
+
+fn validate_umount(args: &[String]) -> Result<(), Problem> {
+    let mut positionals: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-l" | "-f" => {}
+            other if is_flag(other) => {
+                return Err(rejected(format!("umount 不允许的选项：{other}")));
+            }
+            other => positionals.push(other),
+        }
+    }
+    let [mount_point] = positionals.as_slice() else {
+        return Err(rejected("umount 需要 1 个挂载点"));
+    };
+    ensure_mount_point(mount_point)
+}
+
+fn validate_wipefs(args: &[String]) -> Result<(), Problem> {
+    let mut devices = 0usize;
+    for arg in args {
+        match arg.as_str() {
+            "-a" => {}
+            other if is_flag(other) => {
+                return Err(rejected(format!("wipefs 不允许的选项：{other}")));
+            }
+            other => {
+                ensure_device(other)?;
+                devices += 1;
+            }
+        }
+    }
+    if devices == 0 {
+        return Err(rejected("wipefs 至少需要 1 块设备"));
+    }
+    Ok(())
+}
+
+fn validate_blkid(args: &[String]) -> Result<(), Problem> {
+    const VALUES: &[&str] = &[
+        "UUID", "TYPE", "LABEL", "PARTUUID", "udev", "value", "export", "device",
+    ];
+    let mut devices = 0usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-s" | "-o" | "-c" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("blkid 选项缺少取值"))?;
+                if !VALUES.contains(&value.as_str()) {
+                    return Err(rejected(format!("blkid 取值不在白名单：{value}")));
+                }
+                index += 2;
+            }
+            other if is_flag(other) => {
+                return Err(rejected(format!("blkid 不允许的选项：{other}")));
+            }
+            other => {
+                ensure_device(other)?;
+                devices += 1;
+                index += 1;
+            }
+        }
+    }
+    if devices != 1 {
+        return Err(rejected("blkid 需要且仅需要 1 块设备"));
+    }
+    Ok(())
+}
+
+fn validate_findmnt(args: &[String]) -> Result<(), Problem> {
+    let mut paths = 0usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--target" | "-T" | "--output" | "-o" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("findmnt 选项缺少取值"))?;
+                ensure_plain_token(value)?;
+                index += 2;
+            }
+            "--noheadings" | "-n" | "--json" => index += 1,
+            other if is_flag(other) => {
+                return Err(rejected(format!("findmnt 不允许的选项：{other}")));
+            }
+            other => {
+                if !other.starts_with('/') {
+                    // 这里的裸值只可能是 --output 的字段列表，已在上面的分支吃掉。
+                    return Err(rejected(format!("findmnt 不需要位置参数：{other}")));
+                }
+                ensure_mount_point(other)?;
+                paths += 1;
+                index += 1;
+            }
+        }
+    }
+    if paths > 1 {
+        return Err(rejected("findmnt 只接受 1 个路径"));
+    }
+    Ok(())
+}
+
+fn validate_smartctl(args: &[String]) -> Result<(), Problem> {
+    let mut devices = 0usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-H" | "-A" | "-a" | "-j" | "-x" | "--json" => index += 1,
+            "-n" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| rejected("smartctl -n 缺少取值"))?;
+                if value != "standby" && value != "sleep" && value != "idle" {
+                    return Err(rejected(format!("smartctl -n 取值不合法：{value}")));
+                }
+                index += 2;
+            }
+            other if is_flag(other) => {
+                return Err(rejected(format!("smartctl 不允许的选项：{other}")));
+            }
+            other => {
+                ensure_device(other)?;
+                devices += 1;
+                index += 1;
+            }
+        }
+    }
+    if devices != 1 {
+        return Err(rejected("smartctl 需要且仅需要 1 块设备"));
+    }
+    Ok(())
+}
+
+fn validate_e2fsck(args: &[String]) -> Result<(), Problem> {
+    let mut devices = 0usize;
+    for arg in args {
+        match arg.as_str() {
+            "-f" | "-n" | "-p" | "-y" => {}
+            other if is_flag(other) => {
+                return Err(rejected(format!("e2fsck 不允许的选项：{other}")));
+            }
+            other => {
+                ensure_device(other)?;
+                devices += 1;
+            }
+        }
+    }
+    if devices != 1 {
+        return Err(rejected("e2fsck 需要且仅需要 1 块设备"));
+    }
+    Ok(())
+}
+
+/// Btrfs：只放开 scrub 与 `filesystem usage/show`；`device add/remove` 属于后续高危操作。
+fn validate_btrfs(args: &[String]) -> Result<(), Problem> {
+    let Some(subcommand) = args.first() else {
+        return Err(rejected("btrfs 缺少子命令"));
+    };
+    let mut index = 1usize;
+    match subcommand.as_str() {
+        "scrub" => {
+            let action = args
+                .get(index)
+                .ok_or_else(|| rejected("btrfs scrub 缺少动作"))?;
+            if !matches!(action.as_str(), "start" | "status" | "cancel") {
+                return Err(rejected(format!("btrfs scrub 动作不允许：{action}")));
+            }
+            index += 1;
+            let mut targets = 0usize;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "-B" | "-r" | "-f" => index += 1,
+                    other if is_flag(other) => {
+                        return Err(rejected(format!("btrfs scrub 不允许的选项：{other}")));
+                    }
+                    other => {
+                        ensure_mount_point(other)?;
+                        targets += 1;
+                        index += 1;
+                    }
+                }
+            }
+            if targets != 1 {
+                return Err(rejected("btrfs scrub 需要且仅需要 1 个挂载点"));
+            }
+            Ok(())
+        }
+        "filesystem" => {
+            let action = args
+                .get(index)
+                .ok_or_else(|| rejected("btrfs filesystem 缺少动作"))?;
+            if !matches!(action.as_str(), "usage" | "show" | "df") {
+                return Err(rejected(format!("btrfs filesystem 动作不允许：{action}")));
+            }
+            index += 1;
+            let mut targets = 0usize;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "-b" | "-h" | "--si" | "--raw" => index += 1,
+                    other if is_flag(other) => {
+                        return Err(rejected(format!("btrfs filesystem 不允许的选项：{other}")));
+                    }
+                    other => {
+                        if other.starts_with("/dev/") {
+                            ensure_device(other)?;
+                        } else {
+                            ensure_mount_point(other)?;
+                        }
+                        targets += 1;
+                        index += 1;
+                    }
+                }
+            }
+            if targets > 1 {
+                return Err(rejected("btrfs filesystem 只接受 1 个目标"));
+            }
+            Ok(())
+        }
+        other => Err(rejected(format!("btrfs 子命令不在白名单内：{other}"))),
+    }
+}
+
+/// 一次命令执行的结果；`stdout` / `stderr` 已截断。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration: Duration,
+    pub timed_out: bool,
+}
+
+impl CommandOutput {
+    /// 成功、无输出的默认结果（测试用）。
+    #[must_use]
+    pub fn success() -> Self {
+        Self {
+            exit_code: Some(0),
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration: Duration::ZERO,
+            timed_out: false,
+        }
+    }
+
+    /// 成功并带 stdout（测试用）。
+    #[must_use]
+    pub fn with_stdout(stdout: impl Into<String>) -> Self {
+        Self {
+            stdout: stdout.into(),
+            ..Self::success()
+        }
+    }
+
+    /// 失败并带 stderr（测试用）。
+    #[must_use]
+    pub fn failure(exit_code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            exit_code: Some(exit_code),
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.into(),
+            duration: Duration::ZERO,
+            timed_out: false,
+        }
+    }
+
+    /// 超时（测试用）。
+    #[must_use]
+    pub fn timed_out() -> Self {
+        Self {
+            exit_code: None,
+            success: false,
+            stdout: String::new(),
+            stderr: "命令超时".to_owned(),
+            duration: Duration::ZERO,
+            timed_out: true,
+        }
+    }
+
+    /// 一行摘要，用于审计。
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut text = String::new();
+        if let Some(code) = self.exit_code {
+            text.push_str(&format!("exit={code}"));
+        } else if self.timed_out {
+            text.push_str("timeout");
+        } else {
+            text.push_str("no-exit-code");
+        }
+        let detail = if self.stderr.trim().is_empty() {
+            self.stdout.trim()
+        } else {
+            self.stderr.trim()
+        };
+        if !detail.is_empty() {
+            text.push_str(": ");
+            text.push_str(detail);
+        }
+        text
+    }
+}
+
+/// 执行器返回的 future（避免引入 `async-trait` 依赖，同时保持 `dyn` 可用）。
+pub type CommandFuture<'a> = Pin<Box<dyn Future<Output = CommandOutput> + Send + 'a>>;
+
+/// 命令执行器。实现必须**不经过 shell**。
+pub trait CommandExecutor: std::fmt::Debug + Send + Sync {
+    /// 执行一条已构造好的命令；超时后必须终止子进程。
+    fn run<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a>;
+}
+
+/// 生产执行器：`tokio::process::Command`，清空环境变量并固定 `PATH`。
+#[derive(Debug, Clone, Default)]
+pub struct RealExecutor;
+
+impl RealExecutor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl CommandExecutor for RealExecutor {
+    fn run<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a> {
+        let spec = spec.clone();
+        Box::pin(async move {
+            if let Err(problem) = validate_command(&spec) {
+                return CommandOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: problem.to_string(),
+                    duration: Duration::ZERO,
+                    timed_out: false,
+                };
+            }
+            let started = Instant::now();
+            let mut command = tokio::process::Command::new(&spec.program);
+            command
+                .args(&spec.args)
+                .env_clear()
+                // 固定 PATH：避免调用方环境把攻击者目录排在系统目录之前。
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .env("LC_ALL", "C")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            match tokio::time::timeout(timeout, command.output()).await {
+                Ok(Ok(output)) => CommandOutput {
+                    exit_code: output.status.code(),
+                    success: output.status.success(),
+                    stdout: truncate_output(&output.stdout),
+                    stderr: truncate_output(&output.stderr),
+                    duration: started.elapsed(),
+                    timed_out: false,
+                },
+                Ok(Err(error)) => CommandOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: format!("无法执行 {}：{error}", spec.program),
+                    duration: started.elapsed(),
+                    timed_out: false,
+                },
+                Err(_) => {
+                    // `command.output()` 的 future 被丢弃，`kill_on_drop` 终止子进程。
+                    CommandOutput {
+                        exit_code: None,
+                        success: false,
+                        stdout: String::new(),
+                        stderr: format!("命令超时（{} 秒）", timeout.as_secs()),
+                        duration: started.elapsed(),
+                        timed_out: true,
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// 截断输出：保留尾部（通常包含真正的错误原因），并按字符边界切分。
+fn truncate_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= MAX_OUTPUT_BYTES {
+        return text.trim_end().to_owned();
+    }
+    let mut start = text.len() - MAX_OUTPUT_BYTES;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", text[start..].trim_end())
+}
+
+/// 一条被记录下来的调用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCall {
+    pub spec: CommandSpec,
+    pub timeout: Duration,
+}
+
+/// 测试执行器：记录调用并返回预设输出，**不执行任何进程**。
+///
+/// 预设输出按调用顺序消费；用完后统一返回成功（空输出），因此
+/// "计划里有几步就配几条"是可选的最小心智负担。
+#[derive(Debug, Default)]
+pub struct RecordingExecutor {
+    calls: Mutex<Vec<RecordedCall>>,
+    outputs: Mutex<VecDeque<CommandOutput>>,
+}
+
+impl RecordingExecutor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 按顺序预设输出。
+    #[must_use]
+    pub fn with_outputs(outputs: impl IntoIterator<Item = CommandOutput>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            outputs: Mutex::new(outputs.into_iter().collect()),
+        }
+    }
+
+    /// 已记录的调用（按执行顺序）。
+    #[must_use]
+    pub fn calls(&self) -> Vec<RecordedCall> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
+    }
+
+    /// 调用次数。
+    #[must_use]
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().map(|calls| calls.len()).unwrap_or(0)
+    }
+
+    /// 最后一次调用的命令行（`program args...`），用于断言白名单没有被绕过。
+    #[must_use]
+    pub fn last_command(&self) -> Option<String> {
+        let calls = self.calls();
+        calls.last().map(|call| call.spec.to_display())
+    }
+}
+
+impl CommandExecutor for RecordingExecutor {
+    fn run<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a> {
+        let spec = spec.clone();
+        Box::pin(async move {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(RecordedCall {
+                    spec: spec.clone(),
+                    timeout,
+                });
+            }
+            let next = self
+                .outputs
+                .lock()
+                .ok()
+                .and_then(|mut outputs| outputs.pop_front());
+            next.unwrap_or_else(CommandOutput::success)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(program: &str, args: &[&str]) -> CommandSpec {
+        CommandSpec::new(program).args(args.iter().copied())
+    }
+
+    #[test]
+    fn allowed_programs_are_exactly_the_documented_whitelist() {
+        // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
+        assert_eq!(ALLOWED_PROGRAMS.len(), 10);
+        for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
+            assert!(
+                !ALLOWED_PROGRAMS.contains(&program),
+                "{program} 不得出现在白名单"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_commands_generated_by_storage_crate() {
+        let cases = [
+            "mkfs.ext4 -F -q -L data /dev/disk/by-id/ata-a",
+            "mkfs.ext4 -F -q /dev/disk/by-id/ata-a",
+            "mkfs.btrfs -f -d raid1 -m raid1 /dev/disk/by-id/ata-a /dev/disk/by-id/ata-b",
+            "mount -t btrfs -o noatime /dev/disk/by-id/ata-a /mnt/media",
+            "mount -t ext4 -o noatime UUID=11111111-2222-3333-4444-555555555555 /mnt/old",
+            "umount /mnt/media",
+            "wipefs -a /dev/disk/by-id/ata-a",
+            "blkid -o udev /dev/disk/by-id/ata-a",
+            "blkid -s UUID -o value /dev/disk/by-id/ata-a",
+            "findmnt --target /mnt/media --output SOURCE,TARGET,FSTYPE,OPTIONS --noheadings",
+            "smartctl -H -A -j /dev/disk/by-id/ata-a",
+            "e2fsck -f -n /dev/disk/by-id/ata-a",
+            "btrfs scrub start -B /mnt/media",
+            "btrfs filesystem usage -b /mnt/media",
+        ];
+        for line in cases {
+            let mut parts = line.split(' ');
+            let program = parts.next().expect("program");
+            let args: Vec<&str> = parts.collect();
+            validate_command(&spec(program, &args))
+                .unwrap_or_else(|problem| panic!("{line} 应被接受：{problem}"));
+        }
+    }
+
+    #[test]
+    fn rejects_kernel_device_names_and_unknown_programs() {
+        let cases = [
+            "wipefs -a /dev/sda",
+            "mkfs.ext4 -F /dev/nvme0n1",
+            "dd if=/dev/zero of=/dev/disk/by-id/ata-a bs=4M",
+            "sh -c 'wipefs -a /dev/sda'",
+            "blkdiscard /dev/disk/by-id/ata-a",
+            "mount -t btrfs /dev/sda1 /mnt/x",
+            "wipefs -a /dev/zero",
+        ];
+        for line in cases {
+            let mut parts = line.split(' ');
+            let program = parts.next().expect("program");
+            let args: Vec<&str> = parts.collect();
+            assert!(
+                validate_command(&spec(program, &args)).is_err(),
+                "{line} 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_dangerous_mount_points_and_options() {
+        let cases = [
+            "umount /",
+            "umount /proc",
+            "umount /etc/passwd",
+            "umount relative/path",
+            "mount -t btrfs UUID=1111 /etc",
+            "mount -t btrfs UUID=1111 /mnt/../etc",
+            "mount -t xfs UUID=1111 /mnt/x",
+            "mount -t btrfs -o noatime,exec /mnt/x",
+            "mount --bind /etc /mnt/x",
+            "btrfs scrub start -B /",
+        ];
+        for line in cases {
+            let mut parts = line.split(' ');
+            let program = parts.next().expect("program");
+            let args: Vec<&str> = parts.collect();
+            assert!(
+                validate_command(&spec(program, &args)).is_err(),
+                "{line} 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_btrfs_subcommands_outside_the_whitelist() {
+        for line in [
+            "btrfs device add /dev/disk/by-id/ata-a /mnt/media",
+            "btrfs device remove /dev/disk/by-id/ata-a /mnt/media",
+            "btrfs balance start /mnt/media",
+            "btrfs subvolume delete /mnt/media/sub",
+        ] {
+            let mut parts = line.split(' ');
+            let program = parts.next().expect("program");
+            let args: Vec<&str> = parts.collect();
+            assert!(
+                validate_command(&spec(program, &args)).is_err(),
+                "{line} 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_mkfs_shapes() {
+        assert!(validate_command(&spec("mkfs.ext4", &["-F", "-F"])).is_err());
+        assert!(
+            validate_command(&spec(
+                "mkfs.ext4",
+                &["/dev/disk/by-id/ata-a", "/dev/disk/by-id/ata-b"]
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_command(&spec(
+                "mkfs.btrfs",
+                &["-f", "-d", "raid5", "/dev/disk/by-id/ata-a"]
+            ))
+            .is_err(),
+            "RAID5 在第一阶段禁用"
+        );
+        assert!(
+            validate_command(&spec(
+                "mkfs.btrfs",
+                &["-f", "-L", "my pool", "/dev/disk/by-id/ata-a"]
+            ))
+            .is_err(),
+            "含空白的卷标必须被拒绝"
+        );
+    }
+
+    #[test]
+    fn validate_commands_reports_the_offending_step() {
+        let steps = vec![
+            spec("umount", &["/mnt/media"]),
+            spec("wipefs", &["-a", "/dev/sda"]),
+        ];
+        let problem = validate_commands(&steps).expect_err("第二步必须被拒绝");
+        let detail = problem.detail.unwrap_or_default();
+        assert!(detail.contains("第 2 条命令"), "{detail}");
+        assert!(detail.contains("/dev/sda"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn recording_executor_records_calls_and_returns_preset_output() {
+        let executor = RecordingExecutor::with_outputs([CommandOutput::with_stdout("done\n")]);
+        let command = spec("umount", &["/mnt/media"]);
+        let output = executor.run(&command, Duration::from_secs(5)).await;
+        assert!(output.success);
+        assert_eq!(output.stdout, "done\n");
+        assert_eq!(executor.call_count(), 1);
+        assert_eq!(
+            executor.last_command().as_deref(),
+            Some("umount /mnt/media")
+        );
+        // 预设输出消费完后退化为成功。
+        let second = executor.run(&command, Duration::from_secs(5)).await;
+        assert!(second.success);
+        assert_eq!(executor.call_count(), 2);
+    }
+
+    #[test]
+    fn output_is_truncated_at_char_boundary() {
+        let long = "错".repeat(MAX_OUTPUT_BYTES);
+        let truncated = truncate_output(long.as_bytes());
+        assert!(truncated.starts_with('…'));
+        assert!(truncated.len() <= MAX_OUTPUT_BYTES + '…'.len_utf8());
+        // 截断没有破坏多字节字符（否则会变成 U+FFFD）。
+        assert!(!truncated.contains('\u{FFFD}'));
+        assert!(truncated.ends_with('错'));
+    }
+
+    #[test]
+    fn command_output_summary_prefers_stderr() {
+        let output = CommandOutput {
+            exit_code: Some(32),
+            success: false,
+            stdout: "ignored".to_owned(),
+            stderr: "not mounted".to_owned(),
+            duration: Duration::ZERO,
+            timed_out: false,
+        };
+        assert_eq!(output.summary(), "exit=32: not mounted");
+        assert!(CommandOutput::timed_out().summary().contains("timeout"));
+    }
+}

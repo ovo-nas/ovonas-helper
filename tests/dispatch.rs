@@ -41,7 +41,7 @@ async fn ping_returns_pong() {
 }
 
 #[tokio::test]
-async fn reauth_fails_closed_without_pam() {
+async fn reauth_fails_closed_when_verifier_rejects() {
     let dir = tempfile::tempdir().unwrap();
     let request = Request::new(RpcRequest::VerifyPassword(VerifyPasswordParams {
         admin_user: "alice".to_owned(),

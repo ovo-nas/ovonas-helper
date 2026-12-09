@@ -8,9 +8,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use ovonas_common::config::Config;
-use ovonas_rpc::server::{
-    ServerConfig, serve_on_with_shutdown, serve_with_shutdown,
-};
+use ovonas_rpc::server::{ServerConfig, serve_on_with_shutdown, serve_with_shutdown};
 use ovonas_rpc::{PasswordVerifier, TicketSigner};
 use tracing_subscriber::EnvFilter;
 
@@ -121,7 +119,9 @@ fn build_verifier(config: &Config) -> Arc<dyn PasswordVerifier> {
             service = %config.auth.pam_service,
             "二次认证使用 PAM service（不读取 /etc/sudoers 的 NOPASSWD 设置）"
         );
-        return Arc::new(ovonas_pam::PamVerifier::new(config.auth.pam_service.clone()));
+        Arc::new(ovonas_pam::PamVerifier::new(
+            config.auth.pam_service.clone(),
+        ))
     }
 
     #[cfg(not(feature = "pam"))]
@@ -132,7 +132,10 @@ fn build_verifier(config: &Config) -> Arc<dyn PasswordVerifier> {
 }
 
 /// `--check-config`：打印解析后的配置与关键运行参数，供安装脚本与排障使用。
-fn check_config(config: &Config, socket: Option<&std::path::Path>) -> Result<(), Box<dyn std::error::Error>> {
+fn check_config(
+    config: &Config,
+    socket: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let socket_path = socket.unwrap_or(&config.helper.socket);
 
     println!("config: 通过");
@@ -142,7 +145,10 @@ fn check_config(config: &Config, socket: Option<&std::path::Path>) -> Result<(),
         println!("警告: core_uid=0（未初始化），Helper 将拒绝所有连接（fail-closed）");
     }
     println!("pam_service: {}", config.auth.pam_service);
-    println!("ticket_key_file: {}", config.helper.ticket_key_file.display());
+    println!(
+        "ticket_key_file: {}",
+        config.helper.ticket_key_file.display()
+    );
     println!("audit_log: {}", config.logging.audit_log.display());
     println!("ticket_ttl_secs: {}", config.helper.ticket_ttl_secs);
     println!("--- 完整配置 ---");

@@ -112,9 +112,7 @@ async fn verify_password(
     let pam_user = admin_user.clone();
     let verification = tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
         .await
-        .unwrap_or_else(|error| {
-            Err(VerifyError::Internal(format!("密码校验任务异常：{error}")))
-        });
+        .unwrap_or_else(|error| Err(VerifyError::Internal(format!("密码校验任务异常：{error}"))));
 
     match verification {
         Ok(()) => {

@@ -42,8 +42,13 @@ jobs:
         with:
           repository: ovo-nas/ovonas-pam
           path: ovonas-pam
-      - name: 安装 libpam 开发文件
-        run: sudo apt-get update && sudo apt-get install -y libpam0g-dev
+      - name: 检出 ovonas-storage
+        uses: actions/checkout@v4
+        with:
+          repository: ovo-nas/ovonas-storage
+          path: ovonas-storage
+      - name: 安装 PAM / libclang 开发文件
+        run: sudo apt-get update && sudo apt-get install -y libpam0g-dev libclang-dev
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ovonas-helper

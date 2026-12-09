@@ -11,3 +11,4 @@
 pub mod audit;
 pub mod service;
 pub mod system;
+pub mod throttle;

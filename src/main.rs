@@ -14,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 
 use ovonas_helper::audit::AuditLog;
 use ovonas_helper::service::{HelperState, dispatch};
+use ovonas_helper::throttle::AuthThrottle;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -60,6 +61,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         verifier: build_verifier(&config),
         tickets,
         audit: AuditLog::new(config.logging.audit_log.clone()),
+        throttle: AuthThrottle::new(
+            config.auth.login_max_failures,
+            std::time::Duration::from_secs(
+                u64::try_from(config.auth.lockout_minutes.max(1)).unwrap_or(15) * 60,
+            ),
+        ),
         started_at: Instant::now(),
     });
 

@@ -28,6 +28,9 @@ cargo test --all-targets
 （Debian/Ubuntu：`libpam0g-dev`；Arch：`pam`）。未编译 `pam` feature 时 Helper 会
 fail-closed：所有高危操作都会被拒绝。
 
+二次认证在 Helper 侧还有独立的失败限流（读 `[auth].login_max_failures` 与
+`lockout_minutes`）：即使 Core 会话被盗，也无法把 Helper 当成密码猜测代理。
+
 ## 版本
 
 当前 `0.1.0`，对应 ovoNAS P0 骨架。内部依赖按 Git tag `v0.1.0` 对齐；

@@ -20,6 +20,7 @@ fn state(dir: &std::path::Path) -> Arc<HelperState> {
         verifier: Arc::new(ovonas_rpc::RejectingVerifier),
         tickets: TicketSigner::new(vec![3_u8; 32], chrono::Duration::seconds(120)).unwrap(),
         audit: AuditLog::new(dir.join("audit.log")),
+        throttle: ovonas_helper::throttle::AuthThrottle::new(5, std::time::Duration::from_secs(60)),
         started_at: Instant::now(),
     })
 }
@@ -113,4 +114,63 @@ async fn ticket_bound_to_other_target_is_rejected() {
         RpcResult::Denied(problem) => assert_eq!(problem.code, codes::RPC_TARGET_MISMATCH),
         other => panic!("期望 Denied(target mismatch)，实际 {other:?}"),
     }
+}
+
+#[derive(Debug)]
+struct AlwaysRejected;
+
+impl ovonas_rpc::PasswordVerifier for AlwaysRejected {
+    fn verify(
+        &self,
+        _user: &str,
+        _password: &ovonas_common::secret::SecretString,
+    ) -> Result<(), ovonas_rpc::VerifyError> {
+        Err(ovonas_rpc::VerifyError::Rejected)
+    }
+}
+
+fn locked_state_with(max_failures: u32, dir: &std::path::Path) -> Arc<HelperState> {
+    Arc::new(HelperState {
+        verifier: Arc::new(AlwaysRejected),
+        tickets: TicketSigner::new(vec![3_u8; 32], chrono::Duration::seconds(120)).unwrap(),
+        audit: AuditLog::new(dir.join("audit.log")),
+        throttle: ovonas_helper::throttle::AuthThrottle::new(
+            max_failures,
+            std::time::Duration::from_secs(60),
+        ),
+        started_at: Instant::now(),
+    })
+}
+
+#[tokio::test]
+async fn repeated_wrong_passwords_are_throttled_at_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = locked_state_with(2, dir.path());
+
+    let attempt = || {
+        Request::new(RpcRequest::VerifyPassword(VerifyPasswordParams {
+            admin_user: "alice".to_owned(),
+            password: SecretString::new("wrong"),
+            op: OperationKind::Mount,
+            target: "/dev/disk/by-id/ata-x".to_owned(),
+            operation_digest: "digest".to_owned(),
+        }))
+    };
+
+    for _ in 0..2 {
+        match dispatch(state.clone(), attempt()).await.result {
+            RpcResult::Denied(problem) => assert_eq!(problem.code, codes::REAUTH_FAILED),
+            other => panic!("期望密码错误，实际 {other:?}"),
+        }
+    }
+
+    // 第 3 次直接锁定，不再调用 PAM。
+    match dispatch(state.clone(), attempt()).await.result {
+        RpcResult::Denied(problem) => assert_eq!(problem.code, codes::LOCKED),
+        other => panic!("期望被限流，实际 {other:?}"),
+    }
+
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(audit.contains("throttled"));
+    assert!(!audit.contains("wrong"), "审计不得包含密码");
 }

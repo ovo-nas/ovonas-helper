@@ -16,12 +16,15 @@ use ovonas_common::rpc::{
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 
 use crate::audit::AuditLog;
+use crate::throttle::{AuthThrottle, ThrottleDecision};
 
 /// Helper 进程内状态。
 pub struct HelperState {
     pub verifier: Arc<dyn PasswordVerifier>,
     pub tickets: TicketSigner,
     pub audit: AuditLog,
+    /// 二次认证失败限流（与 Core 登录同参数，见 `[auth]`）。
+    pub throttle: AuthThrottle,
     pub started_at: Instant,
 }
 
@@ -90,6 +93,31 @@ async fn verify_password(
         return Err(Problem::new(codes::VALIDATION, "用户名与目标不能为空"));
     }
 
+    // 先查限流：锁定期间不调用 PAM，也不消耗 PAM 侧的重试次数。
+    if let ThrottleDecision::Locked { retry_after } =
+        state.throttle.check(&admin_user, Instant::now())
+    {
+        let problem = Problem::new(
+            codes::LOCKED,
+            format!(
+                "二次认证失败次数过多，请 {} 秒后重试",
+                retry_after.as_secs()
+            ),
+        );
+        state.audit.record(
+            &AuditEvent::new(
+                AuditSource::Helper,
+                Actor::administrator(admin_user, None),
+                format!("{}.reauth", op.as_str()),
+            )
+            .with_target(target)
+            .with_outcome(AuditOutcome::Denied)
+            .with_request_id(request_id.to_string())
+            .with_detail(serde_json::json!({ "reason": "throttled" })),
+        );
+        return Err(problem);
+    }
+
     let audit_base = |outcome: AuditOutcome, detail: Option<serde_json::Value>| {
         let mut event = AuditEvent::new(
             AuditSource::Helper,
@@ -116,6 +144,7 @@ async fn verify_password(
 
     match verification {
         Ok(()) => {
+            state.throttle.record_success(&admin_user);
             let grant = state.tickets.issue(op, target.clone(), operation_digest);
             audit_base(AuditOutcome::Success, None);
             Ok(RpcResult::Reauth(TicketGrant {
@@ -126,6 +155,10 @@ async fn verify_password(
             }))
         }
         Err(error) => {
+            // 只有"密码/账号不对"计入失败；部署错误（PAM 未初始化）不应把用户锁死。
+            if matches!(error, VerifyError::Rejected | VerifyError::Locked) {
+                state.throttle.record_failure(&admin_user, Instant::now());
+            }
             let code = match error {
                 VerifyError::Unavailable => codes::UNAVAILABLE,
                 VerifyError::Rejected => codes::REAUTH_FAILED,

@@ -1,7 +1,9 @@
 //! RPC 白名单分发。
 //!
-//! P0 只开放 `Ping` / `GetSystemInfo` / `VerifyPassword` / `ConsumeTicket`。
-//! 高危业务方法（存储、应用、文件）在 P2/P4 追加，且必须携带一次性授权。
+//! 当前白名单：`Ping` / `GetSystemInfo` / `VerifyPassword` / `ConsumeTicket`，
+//! 加上 P1 的只读方法 `GetSystemMetrics` / `GetNetworkInfo` / `GetServiceStatus` /
+//! `CheckDependencies`。高危业务方法（存储、应用、文件）在 P2/P4 追加，
+//! 且必须携带一次性授权。每个方法（包括只读方法）都会写 Helper 侧审计。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,7 +12,8 @@ use chrono::Utc;
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
-    ConsumeTicketParams, GetSystemInfoParams, PingParams, Pong, Request, Response, RpcRequest,
+    CheckDependenciesParams, ConsumeTicketParams, GetNetworkInfoParams, GetServiceStatusParams,
+    GetSystemInfoParams, GetSystemMetricsParams, PingParams, Pong, Request, Response, RpcRequest,
     RpcResult, TicketAccepted, TicketGrant, VerifyPasswordParams,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
@@ -47,6 +50,16 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::GetSystemInfo(params) => Ok(RpcResult::SystemInfo(system_info(&state, params))),
         RpcRequest::VerifyPassword(params) => verify_password(&state, params, request_id).await,
         RpcRequest::ConsumeTicket(params) => consume_ticket(&state, params, request_id),
+        RpcRequest::GetSystemMetrics(params) => {
+            get_system_metrics(&state, params, request_id).await
+        }
+        RpcRequest::GetNetworkInfo(params) => get_network_info(&state, params, request_id).await,
+        RpcRequest::GetServiceStatus(params) => {
+            get_service_status(&state, params, request_id).await
+        }
+        RpcRequest::CheckDependencies(params) => {
+            check_dependencies(&state, params, request_id).await
+        }
     };
 
     match result {
@@ -56,6 +69,119 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             Response::denied(request_id, problem.with_trace(request_id.to_string()))
         }
     }
+}
+
+/// 写一条 RPC 审计（只读方法也写，便于回答"谁在何时读取了什么"）。
+fn audit_rpc(
+    state: &HelperState,
+    request_id: ovonas_common::ids::RequestId,
+    method: &str,
+    outcome: AuditOutcome,
+    detail: Option<serde_json::Value>,
+) {
+    let mut event = AuditEvent::new(
+        AuditSource::Helper,
+        Actor::system(),
+        format!("rpc.{method}"),
+    )
+    .with_outcome(outcome)
+    .with_request_id(request_id.to_string());
+    if let Some(detail) = detail {
+        event = event.with_detail(detail);
+    }
+    state.audit.record(&event);
+}
+
+/// 把阻塞的只读采集放进线程池，避免卡住 acceptor。
+async fn run_blocking<T, F>(
+    state: &HelperState,
+    request_id: ovonas_common::ids::RequestId,
+    method: &'static str,
+    task: F,
+    on_success: impl FnOnce(T) -> RpcResult,
+) -> Result<RpcResult, Problem>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::task::spawn_blocking(task).await {
+        Ok(value) => {
+            audit_rpc(state, request_id, method, AuditOutcome::Success, None);
+            Ok(on_success(value))
+        }
+        Err(error) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "reason": "join_error" })),
+            );
+            Err(Problem::new(codes::INTERNAL, "只读采集任务异常").with_detail(error.to_string()))
+        }
+    }
+}
+
+async fn get_system_metrics(
+    state: &HelperState,
+    params: GetSystemMetricsParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    let sample = params.sample_millis;
+    run_blocking(
+        state,
+        request_id,
+        "get_system_metrics",
+        move || crate::metrics::collect(sample),
+        RpcResult::SystemMetrics,
+    )
+    .await
+}
+
+async fn get_network_info(
+    state: &HelperState,
+    _params: GetNetworkInfoParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    run_blocking(
+        state,
+        request_id,
+        "get_network_info",
+        crate::network::collect,
+        RpcResult::NetworkInfo,
+    )
+    .await
+}
+
+async fn get_service_status(
+    state: &HelperState,
+    params: GetServiceStatusParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    let units = params.units;
+    run_blocking(
+        state,
+        request_id,
+        "get_service_status",
+        move || crate::services::collect(units.as_deref()),
+        RpcResult::ServiceStatus,
+    )
+    .await
+}
+
+async fn check_dependencies(
+    state: &HelperState,
+    _params: CheckDependenciesParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    run_blocking(
+        state,
+        request_id,
+        "check_dependencies",
+        crate::dependencies::check,
+        RpcResult::Dependencies,
+    )
+    .await
 }
 
 fn pong(state: &HelperState, params: PingParams) -> Pong {

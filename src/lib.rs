@@ -9,6 +9,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod audit;
+pub mod dependencies;
+pub mod metrics;
+pub mod network;
 pub mod service;
+pub mod services;
 pub mod system;
 pub mod throttle;

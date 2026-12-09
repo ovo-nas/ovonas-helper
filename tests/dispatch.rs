@@ -174,3 +174,90 @@ async fn repeated_wrong_passwords_are_throttled_at_helper() {
     assert!(audit.contains("throttled"));
     assert!(!audit.contains("wrong"), "审计不得包含密码");
 }
+
+#[tokio::test]
+async fn metrics_rpc_returns_snapshot_and_writes_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = Request::new(RpcRequest::GetSystemMetrics(
+        ovonas_common::rpc::GetSystemMetricsParams {
+            sample_millis: Some(50),
+        },
+    ));
+
+    match dispatch(state(dir.path()), request)
+        .await
+        .into_result()
+        .unwrap()
+    {
+        RpcResult::SystemMetrics(metrics) => {
+            assert!(metrics.memory.total_kib >= metrics.memory.used_kib);
+            assert!(metrics.cpu.usage_percent <= 100.0);
+        }
+        other => panic!("期望 SystemMetrics，实际 {other:?}"),
+    }
+
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(audit.contains("rpc.get_system_metrics"));
+}
+
+#[tokio::test]
+async fn network_and_service_rpcs_only_return_read_only_data() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let network = Request::new(RpcRequest::GetNetworkInfo(
+        ovonas_common::rpc::GetNetworkInfoParams {},
+    ));
+    match dispatch(state(dir.path()), network)
+        .await
+        .into_result()
+        .unwrap()
+    {
+        RpcResult::NetworkInfo(info) => assert!(!info.hostname.is_empty()),
+        other => panic!("期望 NetworkInfo，实际 {other:?}"),
+    }
+
+    let services = Request::new(RpcRequest::GetServiceStatus(
+        ovonas_common::rpc::GetServiceStatusParams {
+            units: Some(vec!["sshd".to_owned(), "smbd".to_owned()]),
+        },
+    ));
+    match dispatch(state(dir.path()), services)
+        .await
+        .into_result()
+        .unwrap()
+    {
+        RpcResult::ServiceStatus(list) => {
+            // 白名单外的 sshd 被忽略，只查 smbd。
+            assert_eq!(list.services.len(), 1);
+            assert_eq!(list.services[0].unit, "smbd");
+        }
+        other => panic!("期望 ServiceStatus，实际 {other:?}"),
+    }
+
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(audit.contains("rpc.get_network_info"));
+    assert!(audit.contains("rpc.get_service_status"));
+}
+
+#[tokio::test]
+async fn dependencies_rpc_reports_without_executing_installers() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = Request::new(RpcRequest::CheckDependencies(
+        ovonas_common::rpc::CheckDependenciesParams {},
+    ));
+
+    match dispatch(state(dir.path()), request)
+        .await
+        .into_result()
+        .unwrap()
+    {
+        RpcResult::Dependencies(report) => {
+            assert!(!report.distro.id.is_empty());
+            assert!(!report.items.is_empty());
+        }
+        other => panic!("期望 Dependencies，实际 {other:?}"),
+    }
+
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(audit.contains("rpc.check_dependencies"));
+}

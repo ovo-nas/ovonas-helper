@@ -7,8 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
+use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::config::Config;
-use ovonas_rpc::server::{ServerConfig, serve_on_with_shutdown, serve_with_shutdown};
+use ovonas_rpc::server::{
+    RejectEvent, RejectionHandler, ServerConfig, serve_on_with_shutdown_observed,
+    serve_with_shutdown_observed,
+};
 use ovonas_rpc::{PasswordVerifier, TicketSigner};
 use tracing_subscriber::EnvFilter;
 
@@ -57,10 +61,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         chrono::Duration::seconds(ttl),
     )?;
 
+    let audit = AuditLog::new(config.logging.audit_log.clone());
     let state = Arc::new(HelperState {
         verifier: build_verifier(&config),
         tickets,
-        audit: AuditLog::new(config.logging.audit_log.clone()),
+        audit: audit.clone(),
         throttle: AuthThrottle::new(
             config.auth.login_max_failures,
             std::time::Duration::from_secs(
@@ -87,20 +92,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         async move { dispatch(state, request).await }
     };
 
+    // 未知方法 / 协议不匹配在解码阶段就被拒绝，永远到不了 `dispatch`；
+    // 由服务端观察者把拒绝事件写进同一份审计日志。
+    let rejection: RejectionHandler = {
+        let audit = audit.clone();
+        Arc::new(move |event: RejectEvent| {
+            let mut record = AuditEvent::new(AuditSource::Helper, Actor::system(), "rpc.rejected")
+                .with_outcome(AuditOutcome::Denied)
+                .with_detail(serde_json::json!({
+                    "code": event.problem.code,
+                    "message": event.problem.message,
+                }));
+            if let Some(method) = event.method {
+                record = record.with_target(method);
+            }
+            if let Some(request_id) = event.request_id {
+                record = record.with_request_id(request_id.to_string());
+            }
+            audit.record(&record);
+        })
+    };
+
     // 生产环境由 systemd socket activation 提供监听 socket；开发模式自行绑定。
     match ovonas_rpc::server::systemd_listener() {
         Some(listener) => {
             let listener = listener?;
-            serve_on_with_shutdown(
+            serve_on_with_shutdown_observed(
                 listener,
                 server_config.allowed_uid,
                 handler,
+                Some(rejection),
                 shutdown_signal(),
             )
             .await?;
         }
         None => {
-            serve_with_shutdown(server_config, handler, shutdown_signal()).await?;
+            serve_with_shutdown_observed(
+                server_config,
+                handler,
+                Some(rejection),
+                shutdown_signal(),
+            )
+            .await?;
         }
     }
 

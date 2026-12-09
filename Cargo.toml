@@ -1,0 +1,43 @@
+[package]
+name = "ovonas-helper"
+description = "ovoNAS Root Helper：以 root 运行的特权执行服务（仅接受白名单 RPC）"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+authors = ["ovoNAS contributors"]
+repository = "https://github.com/ovo-nas/ovonas-helper"
+
+[[bin]]
+name = "ovonas-helper"
+path = "src/main.rs"
+
+[dependencies]
+ovonas-common = { path = "../ovonas-common" }
+ovonas-rpc = { path = "../ovonas-rpc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process", "test-util"] }
+
+[features]
+default = []
+dev-auth = ["ovonas-rpc/dev-auth"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

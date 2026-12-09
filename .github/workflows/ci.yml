@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    name: fmt + clippy + test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+        with:
+          path: ovonas-helper
+      - name: 检出 ovonas-common
+        uses: actions/checkout@v4
+        with:
+          repository: ovo-nas/ovonas-common
+          path: ovonas-common
+      - name: 检出 ovonas-rpc
+        uses: actions/checkout@v4
+        with:
+          repository: ovo-nas/ovonas-rpc
+          path: ovonas-rpc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ovonas-helper
+      - name: 安装工具链（读取 rust-toolchain.toml）
+        run: rustup show
+        working-directory: ovonas-helper
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+        working-directory: ovonas-helper
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: ovonas-helper
+      - name: 测试
+        run: cargo test --all-targets
+        working-directory: ovonas-helper

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 ovonas-common = { path = "../ovonas-common" }
 ovonas-rpc = { path = "../ovonas-rpc" }
+ovonas-pam = { path = "../ovonas-pam", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -29,7 +30,9 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process", "test-util"] }
 
 [features]
-default = []
+default = ["pam"]
+## 生产实现：PAM service 校验。需要系统 libpam（Debian: libpam0g-dev）。
+pam = ["dep:ovonas-pam"]
 dev-auth = ["ovonas-rpc/dev-auth"]
 
 [lints.rust]

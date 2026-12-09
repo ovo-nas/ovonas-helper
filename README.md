@@ -13,6 +13,7 @@ work/
 ├── ovonas-helper/
 - `../ovonas-common/`
 - `../ovonas-rpc/`
+- `../ovonas-pam/`
 ```
 
 ```bash
@@ -20,6 +21,12 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
+
+## PAM
+
+二次认证用系统 PAM 校验 sudo 密码（专用 service `ovonas`）。构建需要系统 `libpam`
+（Debian/Ubuntu：`libpam0g-dev`；Arch：`pam`）。未编译 `pam` feature 时 Helper 会
+fail-closed：所有高危操作都会被拒绝。
 
 ## 版本
 

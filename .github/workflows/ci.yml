@@ -37,6 +37,13 @@ jobs:
         with:
           repository: ovo-nas/ovonas-rpc
           path: ovonas-rpc
+      - name: 检出 ovonas-pam
+        uses: actions/checkout@v4
+        with:
+          repository: ovo-nas/ovonas-pam
+          path: ovonas-pam
+      - name: 安装 libpam 开发文件
+        run: sudo apt-get update && sudo apt-get install -y libpam0g-dev
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ovonas-helper

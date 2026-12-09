@@ -42,7 +42,7 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
     let result = match request.body {
         RpcRequest::Ping(params) => Ok(RpcResult::Pong(pong(&state, params))),
         RpcRequest::GetSystemInfo(params) => Ok(RpcResult::SystemInfo(system_info(&state, params))),
-        RpcRequest::VerifyPassword(params) => verify_password(&state, params, request_id),
+        RpcRequest::VerifyPassword(params) => verify_password(&state, params, request_id).await,
         RpcRequest::ConsumeTicket(params) => consume_ticket(&state, params, request_id),
     };
 
@@ -73,7 +73,7 @@ fn system_info(
 /// 二次认证：校验 sudo 密码，通过后在 Helper 内签发一次性令牌。
 ///
 /// 密码只在本函数栈内存在，函数返回即被 `SecretString::drop` 零化。
-fn verify_password(
+async fn verify_password(
     state: &HelperState,
     params: VerifyPasswordParams,
     request_id: ovonas_common::ids::RequestId,
@@ -106,7 +106,17 @@ fn verify_password(
         state.audit.record(&event);
     };
 
-    match state.verifier.verify(&admin_user, &password) {
+    // PAM 可能阻塞（pam_unix 会 fork unix_chkpwd），放到阻塞线程池，避免卡住 acceptor。
+    // 密码随闭包移动，任务结束即被 `SecretString::drop` 零化。
+    let verifier = Arc::clone(&state.verifier);
+    let pam_user = admin_user.clone();
+    let verification = tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
+        .await
+        .unwrap_or_else(|error| {
+            Err(VerifyError::Internal(format!("密码校验任务异常：{error}")))
+        });
+
+    match verification {
         Ok(()) => {
             let grant = state.tickets.issue(op, target.clone(), operation_digest);
             audit_base(AuditOutcome::Success, None);

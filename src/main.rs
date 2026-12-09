@@ -8,8 +8,10 @@ use std::time::Instant;
 
 use clap::Parser;
 use ovonas_common::config::Config;
-use ovonas_rpc::server::{ServerConfig, serve, serve_on};
-use ovonas_rpc::{PasswordVerifier, RejectingVerifier, TicketSigner};
+use ovonas_rpc::server::{
+    ServerConfig, serve_on_with_shutdown, serve_with_shutdown,
+};
+use ovonas_rpc::{PasswordVerifier, TicketSigner};
 use tracing_subscriber::EnvFilter;
 
 use ovonas_helper::audit::AuditLog;
@@ -29,6 +31,10 @@ struct Args {
     /// 覆盖 socket 路径（调试用；生产环境由 systemd socket activation 提供）。
     #[arg(long)]
     socket: Option<PathBuf>,
+
+    /// 只校验配置与运行环境，不启动服务（用于安装脚本与排障）。
+    #[arg(long)]
+    check_config: bool,
 }
 
 #[tokio::main]
@@ -36,6 +42,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let config = Config::load(&args.config)?;
     init_tracing(&config);
+
+    if args.check_config {
+        return check_config(&config, args.socket.as_deref());
+    }
 
     let socket_path = args
         .socket
@@ -76,10 +86,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match ovonas_rpc::server::systemd_listener() {
         Some(listener) => {
             let listener = listener?;
-            serve_on(listener, server_config.allowed_uid, handler).await?;
+            serve_on_with_shutdown(
+                listener,
+                server_config.allowed_uid,
+                handler,
+                shutdown_signal(),
+            )
+            .await?;
         }
         None => {
-            serve(server_config, handler).await?;
+            serve_with_shutdown(server_config, handler, shutdown_signal()).await?;
         }
     }
 
@@ -91,18 +107,78 @@ fn core_uid(config: &Config) -> u32 {
     config.helper.core_uid
 }
 
-fn build_verifier(_config: &Config) -> Arc<dyn PasswordVerifier> {
+fn build_verifier(config: &Config) -> Arc<dyn PasswordVerifier> {
     #[cfg(feature = "dev-auth")]
-    {
-        if let Ok(password) = std::env::var("OVONAS_DEV_PASSWORD") {
-            let user = std::env::var("OVONAS_DEV_USER").unwrap_or_else(|_| "root".to_owned());
-            tracing::warn!("dev-auth 已启用：二次认证使用静态凭据，禁止用于生产");
-            return Arc::new(ovonas_rpc::pam::StaticVerifier::new(user, password));
-        }
+    if let Ok(password) = std::env::var("OVONAS_DEV_PASSWORD") {
+        let user = std::env::var("OVONAS_DEV_USER").unwrap_or_else(|_| "root".to_owned());
+        tracing::warn!("dev-auth 已启用：二次认证使用静态凭据，禁止用于生产");
+        return Arc::new(ovonas_rpc::pam::StaticVerifier::new(user, password));
     }
 
-    tracing::warn!("未启用 PAM 实现：二次认证 fail-closed，所有高危操作都会被拒绝");
-    Arc::new(RejectingVerifier)
+    #[cfg(feature = "pam")]
+    {
+        tracing::info!(
+            service = %config.auth.pam_service,
+            "二次认证使用 PAM service（不读取 /etc/sudoers 的 NOPASSWD 设置）"
+        );
+        return Arc::new(ovonas_pam::PamVerifier::new(config.auth.pam_service.clone()));
+    }
+
+    #[cfg(not(feature = "pam"))]
+    {
+        tracing::warn!("未编译 PAM 支持：二次认证 fail-closed，所有高危操作都会被拒绝");
+        Arc::new(ovonas_rpc::RejectingVerifier)
+    }
+}
+
+/// `--check-config`：打印解析后的配置与关键运行参数，供安装脚本与排障使用。
+fn check_config(config: &Config, socket: Option<&std::path::Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let socket_path = socket.unwrap_or(&config.helper.socket);
+
+    println!("config: 通过");
+    println!("socket: {}", socket_path.display());
+    println!("core_uid: {}", config.helper.core_uid);
+    if config.helper.core_uid == 0 {
+        println!("警告: core_uid=0（未初始化），Helper 将拒绝所有连接（fail-closed）");
+    }
+    println!("pam_service: {}", config.auth.pam_service);
+    println!("ticket_key_file: {}", config.helper.ticket_key_file.display());
+    println!("audit_log: {}", config.logging.audit_log.display());
+    println!("ticket_ttl_secs: {}", config.helper.ticket_ttl_secs);
+    println!("--- 完整配置 ---");
+    println!("{}", serde_json::to_string_pretty(config)?);
+
+    Ok(())
+}
+
+/// SIGTERM / SIGINT：systemd 停止服务时先发 SIGTERM，给正在处理的请求留出时间。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "无法监听 SIGTERM，仅响应 SIGINT");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+
+    tracing::info!("收到退出信号，停止接受新连接");
 }
 
 fn init_tracing(config: &Config) {

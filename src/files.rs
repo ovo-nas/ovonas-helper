@@ -650,9 +650,9 @@ pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> 
         "mode": stat.st_mode,
         "kind": SFlag::from_bits_truncate(stat.st_mode).bits(),
     });
-    let meta_path = meta_dir.join(format!("{trash_name}.json"));
-    if let Err(error) = std::fs::write(&meta_path, metadata.to_string()) {
-        tracing::warn!(path = %meta_path.display(), %error, "写入回收站元数据失败");
+    let meta_name = format!("{trash_name}.json");
+    if let Err(error) = write_meta(&meta_dir, &meta_name, metadata.to_string().as_bytes()) {
+        tracing::warn!(%error, "写入回收站元数据失败");
     }
 
     Ok(FileOperationResult::Delete(FileDeleteResult {
@@ -661,31 +661,18 @@ pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> 
     }))
 }
 
-fn prepare_trash(
-    mount_path: &str,
-    identity: &FileIdentity,
-) -> Result<(File, std::path::PathBuf), Problem> {
-    let path = Path::new(mount_path)
-        .join(TRASH_DIR)
-        .join(identity.uid.to_string());
-    let meta_dir = path.join(".ovonas-meta");
-    std::fs::create_dir_all(&meta_dir).map_err(|error| map_io(error, "创建回收站目录"))?;
-    let file = nix::fcntl::open(
-        &path,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| map_nix(error, "打开回收站目录"))?;
-    let file = File::from(file);
+fn prepare_trash(mount_path: &str, identity: &FileIdentity) -> Result<(File, File), Problem> {
+    // 不能使用 `create_dir_all` + 绝对路径：池内用户可以预先把 `.ovonas-trash`
+    // 换成符号链接，诱导 Helper 在池外创建/chown 目录。这里从池根开始逐级
+    // `mkdirat` + `openat(O_NOFOLLOW)`。
+    let root = open_root(mount_path)?;
+    let trash = ensure_dir_at(&root, TRASH_DIR, 0o700)?;
+    let uid_name = identity.uid.to_string();
+    let user_dir = ensure_dir_at(&trash, &uid_name, 0o700)?;
+    let meta_dir = ensure_dir_at(&user_dir, ".ovonas-meta", 0o700)?;
+
     if geteuid().is_root() {
-        for target in [path.as_path(), meta_dir.as_path()] {
-            let dir = nix::fcntl::open(
-                target,
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|error| map_nix(error, "打开回收站目录"))?;
-            let dir = File::from(dir);
+        for dir in [&trash, &user_dir, &meta_dir] {
             fchown(
                 dir.as_fd(),
                 Some(Uid::from_raw(identity.uid)),
@@ -696,7 +683,36 @@ fn prepare_trash(
                 .map_err(|error| map_nix(error, "设置回收站权限"))?;
         }
     }
-    Ok((file, meta_dir))
+    Ok((user_dir, meta_dir))
+}
+
+fn ensure_dir_at(parent: &File, name: &str, mode: u32) -> Result<File, Problem> {
+    match nix::sys::stat::mkdirat(parent.as_fd(), name, Mode::from_bits_truncate(mode)) {
+        Ok(()) | Err(nix::Error::EEXIST) => {}
+        Err(error) => return Err(map_nix(error, "创建回收站目录")),
+    }
+    let fd = openat(
+        parent.as_fd(),
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| map_nix(error, "打开回收站目录"))?;
+    Ok(File::from(fd))
+}
+
+fn write_meta(dir: &File, name: &str, bytes: &[u8]) -> Result<(), Problem> {
+    let fd = openat(
+        dir.as_fd(),
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|error| map_nix(error, "创建回收站元数据"))?;
+    let mut file = File::from(fd);
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|error| map_io(error, "写入回收站元数据"))?;
+    Ok(())
 }
 
 /// 打开写会话：创建同目录临时文件。
@@ -1147,6 +1163,39 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(meta_file.path()).expect("read meta"))
                 .expect("json");
         assert_eq!(meta["original_path"], "docs/a.txt");
+    }
+
+    #[test]
+    fn trash_symlink_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        std::fs::create_dir(dir.path().join("outside")).expect("outside");
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join(TRASH_DIR))
+            .expect("symlink");
+        std::fs::write(dir.path().join("a.txt"), b"x").expect("file");
+
+        let path = "a.txt".to_owned();
+        let target = file_target("pool-1", &path);
+        let digest = file_delete_digest("pool-1", &path);
+        let error = delete(FileDeleteParams {
+            ticket: ovonas_common::rpc::TicketUse {
+                token: ovonas_common::rpc::TicketToken::new("test"),
+                op: ovonas_common::rpc::OperationKind::FileDelete,
+                target,
+                operation_digest: digest,
+            },
+            pool_id: "pool-1".to_owned(),
+            mount_path,
+            path,
+            identity: identity(),
+        })
+        .expect_err("must reject symlink trash");
+        assert!(
+            error.code == codes::FILE_IO_ERROR
+                || error.code == codes::INTERNAL
+                || error.code == codes::FORBIDDEN
+        );
+        assert!(dir.path().join("a.txt").exists());
     }
 
     #[test]

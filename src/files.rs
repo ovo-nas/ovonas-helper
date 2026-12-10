@@ -9,6 +9,7 @@
 //! * 上传先写同目录临时文件，`close` 时原子 rename 落位。
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -21,7 +22,9 @@ use chrono::{TimeZone, Utc};
 use nix::dir::Dir;
 use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, readlinkat, renameat, renameat2};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
-use nix::unistd::{Gid, Uid, fchown, getegid, geteuid, getgroups, setfsgid, setfsuid};
+use nix::unistd::{
+    Gid, Uid, User, fchown, getegid, geteuid, getgrouplist, getgroups, setfsgid, setfsuid,
+};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
@@ -175,10 +178,18 @@ impl CredentialGuard {
         }
 
         let previous_groups = getgroups().map_err(|error| map_nix(error, "读取附加组"))?;
-        let mut groups: Vec<rustix::thread::Gid> = identity
-            .groups
-            .iter()
-            .copied()
+        let mut group_ids: Vec<u32> = identity.groups.clone();
+        // 宿主机 NSS 才是文件权限的真相：优先按 uid 解析真实附加组，
+        // 再并上 Core 传来的映射（后者可能包含 ovoNAS 内部组）。
+        if let Ok(Some(user)) = User::from_uid(Uid::from_raw(identity.uid)) {
+            if let Ok(name) = CString::new(user.name.clone()) {
+                if let Ok(host_groups) = getgrouplist(&name, Gid::from_raw(identity.gid)) {
+                    group_ids.extend(host_groups.into_iter().map(|gid| gid.as_raw()));
+                }
+            }
+        }
+        let mut groups: Vec<rustix::thread::Gid> = group_ids
+            .into_iter()
             .map(rustix::thread::Gid::from_raw)
             .collect();
         let primary = rustix::thread::Gid::from_raw(identity.gid);

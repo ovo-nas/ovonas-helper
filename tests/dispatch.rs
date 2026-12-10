@@ -24,6 +24,7 @@ fn state(dir: &std::path::Path) -> Arc<HelperState> {
         started_at: Instant::now(),
         executor: Arc::new(ovonas_helper::commands::RealExecutor::new()),
         host: Arc::new(ovonas_storage::host::RealHost::new()),
+        files: Arc::new(ovonas_helper::files::FileSessions::default()),
     })
 }
 
@@ -143,6 +144,7 @@ fn locked_state_with(max_failures: u32, dir: &std::path::Path) -> Arc<HelperStat
         started_at: Instant::now(),
         executor: Arc::new(ovonas_helper::commands::RealExecutor::new()),
         host: Arc::new(ovonas_storage::host::RealHost::new()),
+        files: Arc::new(ovonas_helper::files::FileSessions::default()),
     })
 }
 

@@ -1,0 +1,1180 @@
+//! 文件访问能力（ADR-0003 / ADR-0011 / ADR-0019）。
+//!
+//! 安全边界：
+//! * 所有路径都相对**已挂载的存储池根**，拒绝绝对路径、`..`、空组件与 NUL；
+//! * 逐级 `openat(O_NOFOLLOW|O_DIRECTORY)`，最终文件也不跟随符号链接；
+//! * 以目标 UID/GID + 附加组执行，并在操作线程内临时清空 effective capabilities，
+//!   避免 root 的 `CAP_DAC_OVERRIDE` 绕过权限位；
+//! * 删除只移动到池内 `.ovonas-trash/<uid>/`，不直接 `unlink`；
+//! * 上传先写同目录临时文件，`close` 时原子 rename 落位。
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::{TimeZone, Utc};
+use nix::dir::Dir;
+use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, readlinkat, renameat, renameat2};
+use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
+use nix::unistd::{Gid, Uid, fchown, getegid, geteuid, getgroups, setfsgid, setfsuid};
+use ovonas_common::error::{Problem, codes};
+use ovonas_common::rpc::{
+    FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
+    FileListResult, FileMkdirParams, FileOperationResult, FileReadChunkParams, FileReadChunkResult,
+    FileReadCloseParams, FileReadOpenParams, FileReadOpenResult, FileStatParams,
+    FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult, FileWriteCloseParams,
+    FileWriteOpenParams, FileWriteOpenResult, decode_file_chunk, encode_file_chunk,
+    file_delete_digest, file_target,
+};
+use ovonas_storage::host::RealHost;
+use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
+
+/// 会话空闲超时。
+const SESSION_IDLE: Duration = Duration::from_secs(10 * 60);
+/// 最多同时存在的传输会话。
+const SESSION_MAX: usize = 64;
+/// 默认目录分页大小。
+const DEFAULT_LIMIT: u32 = 1000;
+const MAX_LIMIT: u32 = 5000;
+const TRASH_DIR: &str = ".ovonas-trash";
+const UPLOAD_PREFIX: &str = ".ovonas-upload-";
+
+/// 文件传输会话表。会话只存在于 Helper 进程内，重启即失效。
+#[derive(Default)]
+pub struct FileSessions {
+    inner: Mutex<SessionTable>,
+}
+
+impl std::fmt::Debug for FileSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let table = self.lock();
+        f.debug_struct("FileSessions")
+            .field("writes", &table.writes.len())
+            .field("reads", &table.reads.len())
+            .finish()
+    }
+}
+
+impl FileSessions {
+    fn lock(&self) -> MutexGuard<'_, SessionTable> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn cleanup(table: &mut SessionTable) {
+        let now = Instant::now();
+        table
+            .writes
+            .retain(|_, session| now.duration_since(session.last_used) < SESSION_IDLE);
+        table
+            .reads
+            .retain(|_, session| now.duration_since(session.last_used) < SESSION_IDLE);
+    }
+
+    fn can_open(table: &SessionTable) -> Result<(), Problem> {
+        if table.writes.len() + table.reads.len() >= SESSION_MAX {
+            return Err(Problem::new(
+                codes::UNAVAILABLE,
+                "文件传输会话过多，请稍后重试",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SessionTable {
+    writes: HashMap<String, WriteSession>,
+    reads: HashMap<String, ReadSession>,
+}
+
+struct WriteSession {
+    pool_id: String,
+    path: String,
+    parent: File,
+    temp_name: String,
+    final_name: String,
+    file: File,
+    identity: FileIdentity,
+    mode: u32,
+    written: u64,
+    overwrite: bool,
+    last_used: Instant,
+    finalized: bool,
+}
+
+impl Drop for WriteSession {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
+        }
+        // 尽力删除临时文件；失败只可能留下一个隐藏文件，不能影响主错误。
+        let _ = nix::unistd::unlinkat(
+            self.parent.as_fd(),
+            self.temp_name.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+    }
+}
+
+struct ReadSession {
+    file: File,
+    size: u64,
+    last_used: Instant,
+}
+
+/// 以目标用户身份执行文件操作；Drop 时恢复。
+///
+/// root 下切换 `fsuid/fsgid` + 附加组，并清空当前线程的 effective capabilities。
+/// 非 root（开发模式）只允许操作自己的 UID/GID，不做任何切换。
+struct CredentialGuard {
+    active: bool,
+    previous_uid: Uid,
+    previous_gid: Gid,
+    previous_groups: Vec<Gid>,
+    previous_caps: Option<caps::CapsHashSet>,
+}
+
+impl CredentialGuard {
+    fn enter(identity: &FileIdentity) -> Result<Self, Problem> {
+        if identity.uid == 0 {
+            return Err(Problem::new(
+                codes::FORBIDDEN,
+                "文件操作不允许使用 root 身份",
+            ));
+        }
+
+        let euid = geteuid();
+        if !euid.is_root() {
+            if identity.uid != euid.as_raw() || identity.gid != getegid().as_raw() {
+                return Err(Problem::new(
+                    codes::FORBIDDEN,
+                    "Helper 未以 root 运行，只能操作当前进程自己的 UID/GID",
+                )
+                .with_detail(format!(
+                    "请求 uid={} gid={}，进程 uid={} gid={}",
+                    identity.uid,
+                    identity.gid,
+                    euid.as_raw(),
+                    getegid().as_raw()
+                )));
+            }
+            return Ok(Self {
+                active: false,
+                previous_uid: euid,
+                previous_gid: getegid(),
+                previous_groups: Vec::new(),
+                previous_caps: None,
+            });
+        }
+
+        let previous_groups = getgroups().map_err(|error| map_nix(error, "读取附加组"))?;
+        let mut groups: Vec<rustix::thread::Gid> = identity
+            .groups
+            .iter()
+            .copied()
+            .map(rustix::thread::Gid::from_raw)
+            .collect();
+        let primary = rustix::thread::Gid::from_raw(identity.gid);
+        if !groups.contains(&primary) {
+            groups.push(primary);
+        }
+        // 去重，避免 capset 前的参数噪音。
+        let mut seen = HashSet::new();
+        groups.retain(|gid| seen.insert(gid.as_raw()));
+
+        rustix::thread::set_thread_groups(&groups)
+            .map_err(|error| map_io(error.into(), "切换附加组"))?;
+
+        let previous_uid = setfsuid(Uid::from_raw(identity.uid));
+        let previous_gid = setfsgid(Gid::from_raw(identity.gid));
+        verify_fsuid(identity.uid)?;
+        verify_fsgid(identity.gid)?;
+
+        let previous_caps = caps::read(None, caps::CapSet::Effective).ok();
+        caps::set(None, caps::CapSet::Effective, &caps::CapsHashSet::new()).map_err(|error| {
+            Problem::new(codes::INTERNAL, "清空临时 capability 失败").with_detail(error.to_string())
+        })?;
+
+        Ok(Self {
+            active: true,
+            previous_uid,
+            previous_gid,
+            previous_groups,
+            previous_caps,
+        })
+    }
+}
+
+impl Drop for CredentialGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // 先恢复 effective capabilities，才能再次 setfsuid/setgroups。
+        if let Some(caps) = self.previous_caps.take() {
+            let _ = caps::set(None, caps::CapSet::Effective, &caps);
+        }
+        let _ = setfsuid(self.previous_uid);
+        let _ = setfsgid(self.previous_gid);
+        let previous: Vec<rustix::thread::Gid> = self
+            .previous_groups
+            .iter()
+            .map(|gid| rustix::thread::Gid::from_raw(gid.as_raw()))
+            .collect();
+        let _ = rustix::thread::set_thread_groups(&previous);
+    }
+}
+
+fn verify_fsuid(expected: u32) -> Result<(), Problem> {
+    // `setfsuid(-1)` 不会改变值，只返回当前 fsuid。
+    let current = setfsuid(Uid::from_raw(u32::MAX));
+    if current.as_raw() == expected {
+        Ok(())
+    } else {
+        Err(Problem::new(codes::INTERNAL, "切换 fsuid 失败")
+            .with_detail(format!("期望 {expected}，实际 {}", current.as_raw())))
+    }
+}
+
+fn verify_fsgid(expected: u32) -> Result<(), Problem> {
+    let current = setfsgid(Gid::from_raw(u32::MAX));
+    if current.as_raw() == expected {
+        Ok(())
+    } else {
+        Err(Problem::new(codes::INTERNAL, "切换 fsgid 失败")
+            .with_detail(format!("期望 {expected}，实际 {}", current.as_raw())))
+    }
+}
+
+fn map_nix(error: nix::Error, context: &str) -> Problem {
+    map_io(io::Error::from_raw_os_error(error as i32), context)
+}
+
+fn map_io(error: io::Error, context: &str) -> Problem {
+    let code = match error.kind() {
+        io::ErrorKind::NotFound => codes::FILE_NOT_FOUND,
+        io::ErrorKind::PermissionDenied => codes::FORBIDDEN,
+        io::ErrorKind::AlreadyExists => codes::FILE_CONFLICT,
+        _ => codes::FILE_IO_ERROR,
+    };
+    Problem::new(code, context.to_owned()).with_detail(error.to_string())
+}
+
+/// 校验挂载点：生产环境必须是 mountinfo 里的 ext4/btrfs 挂载点；
+/// 非 root 开发模式退化为“存在的目录”，否则无法在开发机体验文件功能。
+fn validate_mount(mount_path: &str) -> Result<(), Problem> {
+    if mount_path.trim().is_empty() || !mount_path.starts_with('/') {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "存储池挂载点必须是绝对路径",
+        ));
+    }
+    if is_system_path(mount_path) {
+        return Err(Problem::new(codes::FORBIDDEN, "拒绝对系统路径执行文件操作")
+            .with_detail(mount_path.to_owned()));
+    }
+
+    if !geteuid().is_root() {
+        if !Path::new(mount_path).is_dir() {
+            return Err(
+                Problem::new(codes::FILE_NOT_FOUND, "开发模式下存储池目录不存在")
+                    .with_detail(mount_path.to_owned()),
+            );
+        }
+        return Ok(());
+    }
+
+    let host = RealHost::new();
+    let entries = read_mountinfo(&host).map_err(|error| {
+        Problem::new(codes::INTERNAL, "读取挂载表失败").with_detail(error.to_string())
+    })?;
+    let entry = find_by_mount_point(&entries, mount_path).ok_or_else(|| {
+        Problem::new(codes::FILE_PATH_INVALID, "路径不是已挂载的文件系统")
+            .with_detail(mount_path.to_owned())
+    })?;
+    if !matches!(entry.fs_type.as_str(), "ext4" | "btrfs") {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "文件操作只支持 ext4 / btrfs 存储池",
+        )
+        .with_detail(entry.fs_type.clone()));
+    }
+    if entry.is_read_only() {
+        // 读操作可以继续；写操作会在 open 时得到 EROFS，这里不提前拒绝。
+        tracing::debug!(mount_path, "存储池当前为只读挂载");
+    }
+    Ok(())
+}
+
+fn is_system_path(path: &str) -> bool {
+    const DENY: &[&str] = &[
+        "/boot", "/etc", "/usr", "/var", "/proc", "/sys", "/dev", "/run", "/bin", "/sbin", "/lib",
+        "/lib64", "/home", "/root",
+    ];
+    if path == "/" {
+        return true;
+    }
+    DENY.iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn relative_components(path: &str) -> Result<Vec<String>, Problem> {
+    if path.contains('\0') {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "路径包含 NUL"));
+    }
+    if path.starts_with('/') {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "路径必须相对存储池根，不能以 / 开头",
+        ));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() {
+            return Err(Problem::new(codes::FILE_PATH_INVALID, "路径包含空组件"));
+        }
+        if part == "." || part == ".." {
+            return Err(Problem::new(
+                codes::FILE_PATH_INVALID,
+                "路径不能包含 . 或 ..",
+            ));
+        }
+        if part.len() > 255 {
+            return Err(Problem::new(codes::FILE_PATH_INVALID, "单个路径组件过长"));
+        }
+        parts.push(part.to_owned());
+    }
+    Ok(parts)
+}
+
+fn single_component(name: &str) -> Result<String, Problem> {
+    if name.is_empty() || name.contains('/') || name.contains('\0') || name == "." || name == ".." {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "名称不能为空、不能包含 /，也不能是 . 或 ..",
+        ));
+    }
+    if name.len() > 255 {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "名称过长"));
+    }
+    Ok(name.to_owned())
+}
+
+fn open_root(mount_path: &str) -> Result<File, Problem> {
+    let fd = nix::fcntl::open(
+        mount_path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| map_nix(error, "打开存储池根目录"))?;
+    Ok(File::from(fd))
+}
+
+fn open_dir_chain(root: &File, components: &[String]) -> Result<File, Problem> {
+    let mut current = root
+        .try_clone()
+        .map_err(|error| map_io(error, "复制根目录 fd"))?;
+    for component in components {
+        let fd = openat(
+            current.as_fd(),
+            component.as_str(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| map_nix(error, &format!("打开目录 {component}")))?;
+        current = File::from(fd);
+    }
+    Ok(current)
+}
+
+fn open_parent(root: &File, components: &[String]) -> Result<(File, String), Problem> {
+    let (name, parents) = components
+        .split_last()
+        .ok_or_else(|| Problem::new(codes::FILE_PATH_INVALID, "缺少文件名"))?;
+    let parent = open_dir_chain(root, parents)?;
+    Ok((parent, name.clone()))
+}
+
+fn entry_from_stat(name: &str, stat: &nix::sys::stat::FileStat, link: Option<String>) -> FileEntry {
+    let mode = stat.st_mode;
+    let kind = match SFlag::from_bits_truncate(mode) {
+        SFlag::S_IFDIR => "directory",
+        SFlag::S_IFREG => "file",
+        SFlag::S_IFLNK => "symlink",
+        _ => "other",
+    };
+    let secs = stat.st_mtime;
+    let nanos = u32::try_from(stat.st_mtime_nsec.max(0)).unwrap_or(0);
+    let modified_at = Utc
+        .timestamp_opt(secs, nanos.min(999_999_999))
+        .single()
+        .unwrap_or_else(Utc::now);
+    FileEntry {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        size_bytes: u64::try_from(stat.st_size.max(0)).unwrap_or(0),
+        modified_at,
+        permissions: mode_string(mode),
+        mode,
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        etag: format!(
+            "{:x}-{:x}-{:x}",
+            stat.st_ino,
+            u64::try_from(stat.st_size.max(0)).unwrap_or(0),
+            mtime_ns(stat)
+        ),
+        target: link,
+    }
+}
+
+fn mtime_ns(stat: &nix::sys::stat::FileStat) -> i128 {
+    i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(stat.st_mtime_nsec)
+}
+
+fn mode_string(mode: u32) -> String {
+    let kind = match SFlag::from_bits_truncate(mode) {
+        SFlag::S_IFDIR => 'd',
+        SFlag::S_IFLNK => 'l',
+        SFlag::S_IFREG => '-',
+        SFlag::S_IFIFO => 'p',
+        SFlag::S_IFSOCK => 's',
+        SFlag::S_IFCHR => 'c',
+        SFlag::S_IFBLK => 'b',
+        _ => '?',
+    };
+    let mut out = String::with_capacity(10);
+    out.push(kind);
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    for (bit, ch) in bits {
+        out.push(if mode & bit != 0 { ch } else { '-' });
+    }
+    out
+}
+
+fn stat_at(dir: &File, name: &str) -> Result<nix::sys::stat::FileStat, Problem> {
+    fstatat(dir.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|error| map_nix(error, &format!("读取 {name} 的元数据")))
+}
+
+fn link_target(dir: &File, name: &str, stat: &nix::sys::stat::FileStat) -> Option<String> {
+    if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFLNK {
+        return None;
+    }
+    readlinkat(dir.as_fd(), name)
+        .ok()
+        .map(|value| value.to_string_lossy().into_owned())
+}
+
+/// 列目录。
+pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let components = relative_components(&params.path)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let root = open_root(&params.mount_path)?;
+    let directory = open_dir_chain(&root, &components)?;
+
+    let mut entries = Vec::new();
+    let mut total = 0u64;
+    let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+
+    let dir_fd: OwnedFd = directory
+        .try_clone()
+        .map_err(|error| map_io(error, "复制目录 fd"))?
+        .into();
+    let mut dir = Dir::from_fd(dir_fd).map_err(|error| map_nix(error, "读取目录"))?;
+    for item in dir.iter() {
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => return Err(map_nix(error, "读取目录项")),
+        };
+        let name = item.file_name().to_string_lossy();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let stat = match stat_at(&directory, &name) {
+            Ok(stat) => stat,
+            Err(_) => continue, // 遍历期间被删除的条目直接跳过。
+        };
+        total += 1;
+        if total <= offset as u64 {
+            continue;
+        }
+        if entries.len() >= limit {
+            continue;
+        }
+        let link = link_target(&directory, &name, &stat);
+        entries.push(entry_from_stat(&name, &stat, link));
+    }
+
+    let consumed = offset as u64 + entries.len() as u64;
+    let next_offset = if consumed < total {
+        Some(u32::try_from(consumed).unwrap_or(u32::MAX))
+    } else {
+        None
+    };
+
+    Ok(FileOperationResult::Listing(FileListResult {
+        pool_id: params.pool_id,
+        path: params.path,
+        entries,
+        total,
+        next_offset,
+        truncated: next_offset.is_some(),
+    }))
+}
+
+/// 读取单个路径的元数据。
+pub fn stat(params: FileStatParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let components = relative_components(&params.path)?;
+    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let stat = stat_at(&parent, &name)?;
+    let link = link_target(&parent, &name, &stat);
+    Ok(FileOperationResult::Entry(entry_from_stat(
+        &name, &stat, link,
+    )))
+}
+
+/// 创建目录（只创建最后一层）。
+pub fn mkdir(params: FileMkdirParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let name = single_component(&params.name)?;
+    let parents = relative_components(&params.parent)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let root = open_root(&params.mount_path)?;
+    let parent = open_dir_chain(&root, &parents)?;
+
+    nix::sys::stat::mkdirat(
+        parent.as_fd(),
+        name.as_str(),
+        Mode::from_bits_truncate(0o755),
+    )
+    .map_err(|error| map_nix(error, "创建目录"))?;
+
+    let stat = stat_at(&parent, &name)?;
+    Ok(FileOperationResult::Entry(entry_from_stat(
+        &name, &stat, None,
+    )))
+}
+
+/// 删除到回收站。
+pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    if params.ticket.op != ovonas_common::rpc::OperationKind::FileDelete {
+        return Err(Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "票据操作类型不是 file.delete",
+        ));
+    }
+    let expected_target = file_target(&params.pool_id, &params.path);
+    let expected_digest = file_delete_digest(&params.pool_id, &params.path);
+    if params.ticket.target != expected_target || params.ticket.operation_digest != expected_digest
+    {
+        return Err(Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "票据目标或摘要与删除路径不一致",
+        ));
+    }
+
+    let components = relative_components(&params.path)?;
+    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    if components.first().is_some_and(|first| first == TRASH_DIR) {
+        return Err(Problem::new(codes::FORBIDDEN, "不能直接操作回收站目录"));
+    }
+
+    let stat = stat_at(&parent, &name)?;
+
+    // 回收站目录以 root 准备，再 chown 给目标用户；之后以目标用户身份 rename。
+    let (trash_dir, meta_dir) = prepare_trash(&params.mount_path, &params.identity)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+
+    let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let trash_name = format!("{timestamp}-{suffix}-{name}");
+    renameat(
+        parent.as_fd(),
+        name.as_str(),
+        trash_dir.as_fd(),
+        trash_name.as_str(),
+    )
+    .map_err(|error| map_nix(error, "移动到回收站"))?;
+
+    let trashed_to = format!("{TRASH_DIR}/{}/{}", params.identity.uid, trash_name);
+    // 元数据用于将来恢复：原路径、时间、大小、属主。写失败不影响删除本身。
+    let metadata = serde_json::json!({
+        "original_path": params.path,
+        "trashed_to": trashed_to,
+        "uid": params.identity.uid,
+        "gid": params.identity.gid,
+        "deleted_at": Utc::now().to_rfc3339(),
+        "size_bytes": u64::try_from(stat.st_size.max(0)).unwrap_or(0),
+        "mode": stat.st_mode,
+        "kind": SFlag::from_bits_truncate(stat.st_mode).bits(),
+    });
+    let meta_path = meta_dir.join(format!("{trash_name}.json"));
+    if let Err(error) = std::fs::write(&meta_path, metadata.to_string()) {
+        tracing::warn!(path = %meta_path.display(), %error, "写入回收站元数据失败");
+    }
+
+    Ok(FileOperationResult::Delete(FileDeleteResult {
+        original_path: params.path,
+        trashed_to,
+    }))
+}
+
+fn prepare_trash(
+    mount_path: &str,
+    identity: &FileIdentity,
+) -> Result<(File, std::path::PathBuf), Problem> {
+    let path = Path::new(mount_path)
+        .join(TRASH_DIR)
+        .join(identity.uid.to_string());
+    let meta_dir = path.join(".ovonas-meta");
+    std::fs::create_dir_all(&meta_dir).map_err(|error| map_io(error, "创建回收站目录"))?;
+    let file = nix::fcntl::open(
+        &path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| map_nix(error, "打开回收站目录"))?;
+    let file = File::from(file);
+    if geteuid().is_root() {
+        for target in [path.as_path(), meta_dir.as_path()] {
+            let dir = nix::fcntl::open(
+                target,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| map_nix(error, "打开回收站目录"))?;
+            let dir = File::from(dir);
+            fchown(
+                dir.as_fd(),
+                Some(Uid::from_raw(identity.uid)),
+                Some(Gid::from_raw(identity.gid)),
+            )
+            .map_err(|error| map_nix(error, "设置回收站属主"))?;
+            fchmod(dir.as_fd(), Mode::from_bits_truncate(0o700))
+                .map_err(|error| map_nix(error, "设置回收站权限"))?;
+        }
+    }
+    Ok((file, meta_dir))
+}
+
+/// 打开写会话：创建同目录临时文件。
+pub fn write_open(
+    params: FileWriteOpenParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let components = relative_components(&params.path)?;
+    if components.is_empty() {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "上传路径不能是池根"));
+    }
+    let (parent, final_name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+
+    if !params.overwrite {
+        match fstatat(
+            parent.as_fd(),
+            final_name.as_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => {
+                return Err(
+                    Problem::new(codes::FILE_CONFLICT, "目标已存在；如需覆盖请显式允许")
+                        .with_detail(final_name),
+                );
+            }
+            Err(nix::Error::ENOENT) => {}
+            Err(error) => return Err(map_nix(error, "检查目标文件")),
+        }
+    }
+
+    let temp_name = format!("{UPLOAD_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let fd = openat(
+        parent.as_fd(),
+        temp_name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|error| map_nix(error, "创建上传临时文件"))?;
+    let file = File::from(fd);
+    drop(_guard);
+
+    let mut table = sessions.lock();
+    FileSessions::cleanup(&mut table);
+    FileSessions::can_open(&table)?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    table.writes.insert(
+        session_id.clone(),
+        WriteSession {
+            pool_id: params.pool_id,
+            path: params.path,
+            parent,
+            temp_name,
+            final_name,
+            file,
+            identity: params.identity,
+            mode: params.mode.unwrap_or(0o644) & 0o7777,
+            written: 0,
+            overwrite: params.overwrite,
+            last_used: Instant::now(),
+            finalized: false,
+        },
+    );
+    Ok(FileOperationResult::WriteOpen(FileWriteOpenResult {
+        session_id,
+        max_chunk: FILE_CHUNK_MAX,
+    }))
+}
+
+/// 写入一个分块。`offset` 必须等于累计写入量，避免乱序写造成空洞。
+pub fn write_chunk(
+    params: FileWriteChunkParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    let bytes = decode_file_chunk(&params.data)?;
+    if bytes.len() > FILE_CHUNK_MAX as usize {
+        return Err(Problem::new(codes::VALIDATION, "文件分块超过上限"));
+    }
+    let mut table = sessions.lock();
+    FileSessions::cleanup(&mut table);
+    let session = table
+        .writes
+        .get_mut(&params.session_id)
+        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "上传会话不存在或已过期"))?;
+    if params.offset != session.written {
+        return Err(Problem::new(codes::FILE_CONFLICT, "上传分块 offset 不连续")
+            .with_detail(format!("期望 {}，收到 {}", session.written, params.offset)));
+    }
+    session
+        .file
+        .write_all_at(&bytes, session.written)
+        .map_err(|error| map_io(error, "写入上传临时文件"))?;
+    session.written += bytes.len() as u64;
+    session.last_used = Instant::now();
+    Ok(FileOperationResult::WriteChunk(FileWriteChunkResult {
+        written: bytes.len() as u64,
+        total: session.written,
+    }))
+}
+
+/// 完成上传：fsync + chmod + 原子 rename。
+pub fn write_close(
+    params: FileWriteCloseParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    let mut table = sessions.lock();
+    FileSessions::cleanup(&mut table);
+    let mut session = table
+        .writes
+        .remove(&params.session_id)
+        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "上传会话不存在或已过期"))?;
+
+    let _guard = CredentialGuard::enter(&session.identity)?;
+    session
+        .file
+        .sync_all()
+        .map_err(|error| map_io(error, "同步上传文件"))?;
+    fchmod(session.file.as_fd(), Mode::from_bits_truncate(session.mode))
+        .map_err(|error| map_nix(error, "设置上传文件权限"))?;
+
+    let result = if session.overwrite {
+        renameat(
+            session.parent.as_fd(),
+            session.temp_name.as_str(),
+            session.parent.as_fd(),
+            session.final_name.as_str(),
+        )
+    } else {
+        renameat2(
+            session.parent.as_fd(),
+            session.temp_name.as_str(),
+            session.parent.as_fd(),
+            session.final_name.as_str(),
+            RenameFlags::RENAME_NOREPLACE,
+        )
+    };
+    if let Err(error) = result {
+        return Err(match error {
+            nix::Error::EEXIST => Problem::new(codes::FILE_CONFLICT, "目标已存在"),
+            other => map_nix(other, "上传文件落位失败"),
+        });
+    }
+    session.finalized = true;
+
+    let stat = stat_at(&session.parent, &session.final_name)?;
+    Ok(FileOperationResult::WriteClose(entry_from_stat(
+        &session.final_name,
+        &stat,
+        None,
+    )))
+}
+
+/// 放弃上传，删除临时文件。
+pub fn write_abort(
+    params: FileWriteAbortParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    let mut table = sessions.lock();
+    // Drop 会 unlink 临时文件。
+    table.writes.remove(&params.session_id);
+    Ok(FileOperationResult::Aborted)
+}
+
+/// 打开读会话。
+pub fn read_open(
+    params: FileReadOpenParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let components = relative_components(&params.path)?;
+    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let fd = openat(
+        parent.as_fd(),
+        name.as_str(),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| map_nix(error, "打开文件"))?;
+    let file = File::from(fd);
+    let stat = stat_at(&parent, &name)?;
+    if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "只允许下载普通文件"));
+    }
+    let size = u64::try_from(stat.st_size.max(0)).unwrap_or(0);
+    let etag = format!("{:x}-{:x}-{:x}", stat.st_ino, size, mtime_ns(&stat));
+    drop(_guard);
+
+    let mut table = sessions.lock();
+    FileSessions::cleanup(&mut table);
+    FileSessions::can_open(&table)?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    table.reads.insert(
+        session_id.clone(),
+        ReadSession {
+            file,
+            size,
+            last_used: Instant::now(),
+        },
+    );
+    Ok(FileOperationResult::ReadOpen(FileReadOpenResult {
+        session_id,
+        size,
+        etag,
+        max_chunk: FILE_CHUNK_MAX,
+    }))
+}
+
+/// 读取一个分块。
+pub fn read_chunk(
+    params: FileReadChunkParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    let len = params.len.min(FILE_CHUNK_MAX) as usize;
+    if len == 0 {
+        return Err(Problem::new(codes::VALIDATION, "读取长度不能为 0"));
+    }
+    let mut table = sessions.lock();
+    FileSessions::cleanup(&mut table);
+    let session = table
+        .reads
+        .get_mut(&params.session_id)
+        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "下载会话不存在或已过期"))?;
+    if params.offset > session.size {
+        return Err(Problem::new(codes::VALIDATION, "读取 offset 超出文件大小"));
+    }
+    let mut buffer = vec![0u8; len];
+    let read = session
+        .file
+        .read_at(&mut buffer, params.offset)
+        .map_err(|error| map_io(error, "读取文件"))?;
+    buffer.truncate(read);
+    // 文件在会话期间被截断时 read_at 可能返回 0；此时必须结束，否则 Core 会空转。
+    let eof = read == 0 || params.offset + read as u64 >= session.size;
+    session.last_used = Instant::now();
+    Ok(FileOperationResult::ReadChunk(FileReadChunkResult {
+        data: encode_file_chunk(&buffer),
+        eof,
+    }))
+}
+
+/// 关闭读会话。
+pub fn read_close(
+    params: FileReadCloseParams,
+    sessions: &FileSessions,
+) -> Result<FileOperationResult, Problem> {
+    let mut table = sessions.lock();
+    table.reads.remove(&params.session_id);
+    Ok(FileOperationResult::Closed)
+}
+
+/// 会话里只用于诊断的路径（避免 `dead_code`，也便于未来写进度）。
+#[allow(dead_code)]
+fn session_label(session: &WriteSession) -> (&str, &str) {
+    (session.pool_id.as_str(), session.path.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> FileIdentity {
+        FileIdentity {
+            uid: geteuid().as_raw(),
+            gid: getegid().as_raw(),
+            groups: Vec::new(),
+            username: Some("tester".to_owned()),
+        }
+    }
+
+    fn mount(dir: &tempfile::TempDir) -> String {
+        dir.path().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn rejects_unsafe_paths() {
+        for path in ["/etc/passwd", "a/../../b", "a//b", "./a", "a/./b", "a\0b"] {
+            assert!(relative_components(path).is_err(), "{path} 应该被拒绝");
+        }
+        assert_eq!(
+            relative_components("media/movies").expect("ok"),
+            vec!["media", "movies"]
+        );
+        assert!(relative_components("").expect("root").is_empty());
+    }
+
+    #[test]
+    fn formats_permissions() {
+        assert_eq!(mode_string(0o040755), "drwxr-xr-x");
+        assert_eq!(mode_string(0o100644), "-rw-r--r--");
+    }
+
+    #[test]
+    fn single_component_rejects_slashes() {
+        assert!(single_component("a/b").is_err());
+        assert!(single_component("..").is_err());
+        assert_eq!(single_component("docs").expect("ok"), "docs");
+    }
+
+    #[test]
+    fn lists_mkdirs_uploads_downloads_and_deletes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        let identity = identity();
+
+        // mkdir
+        let result = mkdir(FileMkdirParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            parent: String::new(),
+            name: "docs".to_owned(),
+            identity: identity.clone(),
+        })
+        .expect("mkdir");
+        assert!(matches!(result, FileOperationResult::Entry(_)));
+
+        let sessions = FileSessions::default();
+        // upload two chunks
+        let open = write_open(
+            FileWriteOpenParams {
+                pool_id: "pool-1".to_owned(),
+                mount_path: mount_path.clone(),
+                path: "docs/a.txt".to_owned(),
+                overwrite: false,
+                mode: None,
+                identity: identity.clone(),
+            },
+            &sessions,
+        )
+        .expect("open write");
+        let FileOperationResult::WriteOpen(open) = open else {
+            panic!("open")
+        };
+        for (offset, text) in [(0u64, "hello "), (6, "world")] {
+            write_chunk(
+                FileWriteChunkParams {
+                    session_id: open.session_id.clone(),
+                    offset,
+                    data: encode_file_chunk(text.as_bytes()),
+                },
+                &sessions,
+            )
+            .expect("chunk");
+        }
+        write_close(
+            FileWriteCloseParams {
+                session_id: open.session_id.clone(),
+            },
+            &sessions,
+        )
+        .expect("close");
+
+        // list
+        let listing = list(FileListParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            path: "docs".to_owned(),
+            offset: 0,
+            limit: None,
+            identity: identity.clone(),
+        })
+        .expect("list");
+        let FileOperationResult::Listing(listing) = listing else {
+            panic!("listing")
+        };
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "a.txt");
+        assert_eq!(listing.entries[0].size_bytes, 11);
+
+        // read
+        let read_open = read_open(
+            FileReadOpenParams {
+                pool_id: "pool-1".to_owned(),
+                mount_path: mount_path.clone(),
+                path: "docs/a.txt".to_owned(),
+                identity: identity.clone(),
+            },
+            &sessions,
+        )
+        .expect("open read");
+        let FileOperationResult::ReadOpen(read_open) = read_open else {
+            panic!("read open")
+        };
+        let chunk = read_chunk(
+            FileReadChunkParams {
+                session_id: read_open.session_id.clone(),
+                offset: 0,
+                len: 64,
+            },
+            &sessions,
+        )
+        .expect("read chunk");
+        let FileOperationResult::ReadChunk(chunk) = chunk else {
+            panic!("chunk")
+        };
+        assert_eq!(
+            decode_file_chunk(&chunk.data).expect("decode"),
+            b"hello world"
+        );
+        read_close(
+            FileReadCloseParams {
+                session_id: read_open.session_id,
+            },
+            &sessions,
+        )
+        .expect("close read");
+
+        // delete -> trash
+        let path = "docs/a.txt".to_owned();
+        let target = file_target("pool-1", &path);
+        let digest = file_delete_digest("pool-1", &path);
+        let result = delete(FileDeleteParams {
+            ticket: ovonas_common::rpc::TicketUse {
+                token: ovonas_common::rpc::TicketToken::new("test"),
+                op: ovonas_common::rpc::OperationKind::FileDelete,
+                target,
+                operation_digest: digest,
+            },
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            path: path.clone(),
+            identity: identity.clone(),
+        })
+        .expect("delete");
+        let FileOperationResult::Delete(deleted) = result else {
+            panic!("delete")
+        };
+        assert!(deleted.trashed_to.starts_with(".ovonas-trash/"));
+        assert!(!dir.path().join("docs/a.txt").exists());
+        assert!(
+            std::fs::read_dir(dir.path().join(".ovonas-trash"))
+                .expect("trash")
+                .next()
+                .is_some()
+        );
+        let meta_dir = dir
+            .path()
+            .join(".ovonas-trash")
+            .join(identity.uid.to_string())
+            .join(".ovonas-meta");
+        let meta_file = std::fs::read_dir(meta_dir)
+            .expect("meta")
+            .next()
+            .expect("meta entry")
+            .expect("dir entry");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(meta_file.path()).expect("read meta"))
+                .expect("json");
+        assert_eq!(meta["original_path"], "docs/a.txt");
+    }
+
+    #[test]
+    fn abort_removes_the_temporary_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        let sessions = FileSessions::default();
+        let open = write_open(
+            FileWriteOpenParams {
+                pool_id: "pool-1".to_owned(),
+                mount_path: mount_path.clone(),
+                path: "b.bin".to_owned(),
+                overwrite: false,
+                mode: None,
+                identity: identity(),
+            },
+            &sessions,
+        )
+        .expect("open");
+        let FileOperationResult::WriteOpen(open) = open else {
+            panic!("open")
+        };
+        write_abort(
+            FileWriteAbortParams {
+                session_id: open.session_id,
+            },
+            &sessions,
+        )
+        .expect("abort");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(UPLOAD_PREFIX)
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+}

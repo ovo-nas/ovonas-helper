@@ -11,6 +11,7 @@
 pub mod audit;
 pub mod commands;
 pub mod dependencies;
+pub mod files;
 pub mod metrics;
 pub mod network;
 pub mod service;

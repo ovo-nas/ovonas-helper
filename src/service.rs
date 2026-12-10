@@ -31,6 +31,7 @@ use ovonas_storage::pool::{
 
 use crate::audit::AuditLog;
 use crate::commands::{CommandExecutor, RealExecutor, validate_commands};
+use crate::files::{self, FileSessions};
 use crate::storage::{
     self, DEFAULT_TIMEOUT, PlannedOperation, SkipRules, WIPE_TIMEOUT, ensure_device_unlocked,
     ensure_fs_uuid_present, ensure_mount_point_free, ensure_mount_point_present,
@@ -50,6 +51,8 @@ pub struct HelperState {
     pub executor: Arc<dyn CommandExecutor>,
     /// 只读宿主机视图：生产用 [`RealHost`]，测试注入内存 fixture。
     pub host: Arc<dyn HostFs + Send + Sync>,
+    /// 文件传输会话（上传/下载分块）。
+    pub files: Arc<FileSessions>,
 }
 
 impl HelperState {
@@ -69,6 +72,7 @@ impl HelperState {
             started_at: Instant::now(),
             executor: Arc::new(RealExecutor::new()),
             host: Arc::new(RealHost::new()),
+            files: Arc::new(FileSessions::default()),
         }
     }
 }
@@ -112,6 +116,91 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::StorageScrub(params) => scrub_pool(&state, params, request_id).await,
         RpcRequest::StorageDestroyPool(params) => destroy_pool(&state, params, request_id).await,
         RpcRequest::StorageWipeDevice(params) => wipe_device(&state, params, request_id).await,
+        RpcRequest::FileList(params) => {
+            let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
+            run_file(&state, request_id, "file_list", Some(detail), move || {
+                files::list(params)
+            })
+            .await
+        }
+        RpcRequest::FileStat(params) => {
+            let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
+            run_file(&state, request_id, "file_stat", Some(detail), move || {
+                files::stat(params)
+            })
+            .await
+        }
+        RpcRequest::FileMkdir(params) => {
+            let detail = serde_json::json!({
+                "pool": params.pool_id,
+                "parent": params.parent,
+                "name": params.name
+            });
+            run_file(&state, request_id, "file_mkdir", Some(detail), move || {
+                files::mkdir(params)
+            })
+            .await
+        }
+        RpcRequest::FileDelete(params) => delete_file(&state, params, request_id).await,
+        RpcRequest::FileWriteOpen(params) => {
+            let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
+            let sessions = Arc::clone(&state.files);
+            run_file(
+                &state,
+                request_id,
+                "file_write_open",
+                Some(detail),
+                move || files::write_open(params, &sessions),
+            )
+            .await
+        }
+        RpcRequest::FileWriteChunk(params) => {
+            let sessions = Arc::clone(&state.files);
+            run_file(&state, request_id, "file_write_chunk", None, move || {
+                files::write_chunk(params, &sessions)
+            })
+            .await
+        }
+        RpcRequest::FileWriteClose(params) => {
+            let sessions = Arc::clone(&state.files);
+            run_file(&state, request_id, "file_write_close", None, move || {
+                files::write_close(params, &sessions)
+            })
+            .await
+        }
+        RpcRequest::FileWriteAbort(params) => {
+            let sessions = Arc::clone(&state.files);
+            run_file(&state, request_id, "file_write_abort", None, move || {
+                files::write_abort(params, &sessions)
+            })
+            .await
+        }
+        RpcRequest::FileReadOpen(params) => {
+            let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
+            let sessions = Arc::clone(&state.files);
+            run_file(
+                &state,
+                request_id,
+                "file_read_open",
+                Some(detail),
+                move || files::read_open(params, &sessions),
+            )
+            .await
+        }
+        RpcRequest::FileReadChunk(params) => {
+            let sessions = Arc::clone(&state.files);
+            run_file(&state, request_id, "file_read_chunk", None, move || {
+                files::read_chunk(params, &sessions)
+            })
+            .await
+        }
+        RpcRequest::FileReadClose(params) => {
+            let sessions = Arc::clone(&state.files);
+            run_file(&state, request_id, "file_read_close", None, move || {
+                files::read_close(params, &sessions)
+            })
+            .await
+        }
     };
 
     match result {
@@ -170,6 +259,89 @@ where
                 Some(serde_json::json!({ "reason": "join_error" })),
             );
             Err(Problem::new(codes::INTERNAL, "只读采集任务异常").with_detail(error.to_string()))
+        }
+    }
+}
+
+/// 删除文件：先独立校验一次性票据（绑定 `file.delete` + 池/路径 + 摘要），
+/// 再交给阻塞的文件模块。票据校验失败不会消费票据。
+async fn delete_file(
+    state: &HelperState,
+    params: ovonas_common::rpc::FileDeleteParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{file_delete_digest, file_target};
+
+    let target = file_target(&params.pool_id, &params.path);
+    let digest = file_delete_digest(&params.pool_id, &params.path);
+    if let Err(error) = state.tickets.verify_and_consume(
+        &params.ticket.token,
+        OperationKind::FileDelete,
+        &target,
+        &digest,
+        Utc::now(),
+    ) {
+        let problem = Problem::from(error);
+        audit_rpc(
+            state,
+            request_id,
+            "file_delete",
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "pool": params.pool_id,
+                "path": params.path,
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+
+    let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
+    run_file(state, request_id, "file_delete", Some(detail), move || {
+        files::delete(params)
+    })
+    .await
+}
+
+/// 执行一个阻塞的文件操作，并写 Helper 审计。
+async fn run_file<F>(
+    state: &HelperState,
+    request_id: RequestId,
+    method: &'static str,
+    detail: Option<serde_json::Value>,
+    task: F,
+) -> Result<RpcResult, Problem>
+where
+    F: FnOnce() -> Result<ovonas_common::rpc::FileOperationResult, Problem> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(task).await {
+        Ok(Ok(result)) => {
+            audit_rpc(state, request_id, method, AuditOutcome::Success, detail);
+            Ok(RpcResult::File(result))
+        }
+        Ok(Err(problem)) => {
+            let mut detail = detail.unwrap_or_else(|| serde_json::json!({}));
+            if let Some(object) = detail.as_object_mut() {
+                object.insert("code".to_owned(), serde_json::json!(problem.code));
+            }
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(detail),
+            );
+            Err(problem)
+        }
+        Err(error) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "reason": "join_error" })),
+            );
+            Err(Problem::new(codes::INTERNAL, "文件操作线程异常").with_detail(error.to_string()))
         }
     }
 }

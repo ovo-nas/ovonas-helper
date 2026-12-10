@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
 use nix::dir::Dir;
-use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, readlinkat, renameat, renameat2};
+use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
 use nix::unistd::{
     Gid, Uid, User, fchown, getegid, geteuid, getgrouplist, getgroups, setfsgid, setfsuid,
@@ -834,26 +834,28 @@ pub fn write_close(
     fchmod(session.file.as_fd(), Mode::from_bits_truncate(session.mode))
         .map_err(|error| map_nix(error, "设置上传文件权限"))?;
 
+    // 使用 rustix 的 syscall 封装：不依赖目标 glibc 是否导出 `renameat2`
+    // 符号（aarch64 交叉镜像的旧 glibc 没有），也避免为了 no-replace 写 unsafe。
     let result = if session.overwrite {
-        renameat(
+        rustix::fs::renameat(
             session.parent.as_fd(),
             session.temp_name.as_str(),
             session.parent.as_fd(),
             session.final_name.as_str(),
         )
     } else {
-        renameat2(
+        rustix::fs::renameat_with(
             session.parent.as_fd(),
             session.temp_name.as_str(),
             session.parent.as_fd(),
             session.final_name.as_str(),
-            RenameFlags::RENAME_NOREPLACE,
+            rustix::fs::RenameFlags::NOREPLACE,
         )
     };
     if let Err(error) = result {
         return Err(match error {
-            nix::Error::EEXIST => Problem::new(codes::FILE_CONFLICT, "目标已存在"),
-            other => map_nix(other, "上传文件落位失败"),
+            rustix::io::Errno::EXIST => Problem::new(codes::FILE_CONFLICT, "目标已存在"),
+            other => map_io(other.into(), "上传文件落位失败"),
         });
     }
     session.finalized = true;

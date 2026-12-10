@@ -29,7 +29,7 @@ clap = { version = "4", features = ["derive", "env"] }
 # 只读网络接口枚举（`getifaddrs`）；不使用 `unsafe`，也不执行外部命令。
 nix = { version = "0.30", default-features = false, features = ["net", "dir", "fs", "user"] }
 # 逐线程切换补充组（内核语义，不广播到其它线程）。
-rustix = { version = "1", features = ["thread"] }
+rustix = { version = "1", features = ["thread", "fs"] }
 # 在文件操作线程内临时清空 effective capabilities，避免 root 的 DAC_OVERRIDE 绕过权限位。
 caps = "0.5"
 base64 = "0.22"

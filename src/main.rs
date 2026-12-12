@@ -16,6 +16,7 @@ use ovonas_rpc::{PasswordVerifier, TicketSigner};
 use tracing_subscriber::EnvFilter;
 
 use ovonas_helper::audit::AuditLog;
+use ovonas_helper::identity::IdentityMap;
 use ovonas_helper::service::{HelperState, dispatch};
 use ovonas_helper::throttle::AuthThrottle;
 
@@ -60,7 +61,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         chrono::Duration::seconds(ttl),
     )?;
 
+    ovonas_helper::policy::init(
+        config.storage.strict_pool_root,
+        config.storage.pool_root.clone(),
+    );
     let audit = AuditLog::new(config.logging.audit_log.clone());
+    let identity = IdentityMap::load(config.helper.identity_map.clone())?;
     let state = Arc::new(HelperState::with_system(
         build_verifier(&config),
         tickets,
@@ -71,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 u64::try_from(config.auth.lockout_minutes.max(1)).unwrap_or(15) * 60,
             ),
         ),
+        identity,
     ));
 
     tracing::info!(

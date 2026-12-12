@@ -287,6 +287,7 @@ fn validate_mount(mount_path: &str) -> Result<(), Problem> {
             "存储池挂载点必须是绝对路径",
         ));
     }
+    crate::policy::ensure_mount(mount_path)?;
     if is_system_path(mount_path) {
         return Err(Problem::new(codes::FORBIDDEN, "拒绝对系统路径执行文件操作")
             .with_detail(mount_path.to_owned()));
@@ -979,6 +980,7 @@ mod tests {
 
     fn identity() -> FileIdentity {
         FileIdentity {
+            user_id: 1,
             uid: geteuid().as_raw(),
             gid: getegid().as_raw(),
             groups: Vec::new(),

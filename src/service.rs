@@ -14,14 +14,16 @@ use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::{PoolId, RequestId};
 use ovonas_common::rpc::{
-    CheckDependenciesParams, ConsumeTicketParams, GetNetworkInfoParams, GetServiceStatusParams,
-    GetSystemInfoParams, GetSystemMetricsParams, OperationKind, PingParams, Pong, Request,
-    Response, RpcRequest, RpcResult, StorageCreatePoolParams, StorageDestroyPoolParams,
-    StorageImportPoolParams, StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
-    StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant,
-    TicketUse, VerifyPasswordParams, operation_digest, storage_pool_action_digest,
-    storage_pool_action_plan, storage_pool_destroy_digest, storage_pool_destroy_plan,
-    storage_pool_id_target, storage_pool_target, storage_wipe_digest, storage_wipe_plan,
+    CheckDependenciesParams, ConsumeTicketParams, FileIdentity, GetNetworkInfoParams,
+    GetServiceStatusParams, GetSystemInfoParams, GetSystemMetricsParams, IdentityListParams,
+    IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, OperationKind, PingParams,
+    Pong, Request, Response, RpcRequest, RpcResult, StorageCreatePoolParams,
+    StorageDestroyPoolParams, StorageImportPoolParams, StorageListDevicesParams,
+    StorageMountParams, StorageOperationOutcome, StorageScrubParams, StorageUnmountParams,
+    StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse, VerifyPasswordParams,
+    operation_digest, storage_pool_action_digest, storage_pool_action_plan,
+    storage_pool_destroy_digest, storage_pool_destroy_plan, storage_pool_id_target,
+    storage_pool_target, storage_wipe_digest, storage_wipe_plan,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::host::{HostFs, RealHost};
@@ -32,6 +34,7 @@ use ovonas_storage::pool::{
 use crate::audit::AuditLog;
 use crate::commands::{CommandExecutor, RealExecutor, validate_commands};
 use crate::files::{self, FileSessions};
+use crate::identity::IdentityMap;
 use crate::storage::{
     self, DEFAULT_TIMEOUT, PlannedOperation, SkipRules, WIPE_TIMEOUT, ensure_device_unlocked,
     ensure_fs_uuid_present, ensure_mount_point_free, ensure_mount_point_present,
@@ -53,6 +56,8 @@ pub struct HelperState {
     pub host: Arc<dyn HostFs + Send + Sync>,
     /// 文件传输会话（上传/下载分块）。
     pub files: Arc<FileSessions>,
+    /// Helper 自己持有的 user_id → 宿主机 UID/GID 映射。
+    pub identity: Arc<IdentityMap>,
 }
 
 impl HelperState {
@@ -63,6 +68,7 @@ impl HelperState {
         tickets: TicketSigner,
         audit: AuditLog,
         throttle: AuthThrottle,
+        identity: IdentityMap,
     ) -> Self {
         Self {
             verifier,
@@ -73,6 +79,7 @@ impl HelperState {
             executor: Arc::new(RealExecutor::new()),
             host: Arc::new(RealHost::new()),
             files: Arc::new(FileSessions::default()),
+            identity: Arc::new(identity),
         }
     }
 }
@@ -106,6 +113,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::CheckDependencies(params) => {
             check_dependencies(&state, params, request_id).await
         }
+        RpcRequest::IdentityPut(params) => identity_put(&state, params, request_id),
+        RpcRequest::IdentityRemove(params) => identity_remove(&state, params, request_id),
+        RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
         RpcRequest::StorageListDevices(params) => {
             list_storage_devices(&state, params, request_id).await
         }
@@ -116,21 +126,36 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::StorageScrub(params) => scrub_pool(&state, params, request_id).await,
         RpcRequest::StorageDestroyPool(params) => destroy_pool(&state, params, request_id).await,
         RpcRequest::StorageWipeDevice(params) => wipe_device(&state, params, request_id).await,
-        RpcRequest::FileList(params) => {
+        RpcRequest::FileList(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_list")
+            {
+                return *response;
+            }
             let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
             run_file(&state, request_id, "file_list", Some(detail), move || {
                 files::list(params)
             })
             .await
         }
-        RpcRequest::FileStat(params) => {
+        RpcRequest::FileStat(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_stat")
+            {
+                return *response;
+            }
             let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
             run_file(&state, request_id, "file_stat", Some(detail), move || {
                 files::stat(params)
             })
             .await
         }
-        RpcRequest::FileMkdir(params) => {
+        RpcRequest::FileMkdir(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_mkdir")
+            {
+                return *response;
+            }
             let detail = serde_json::json!({
                 "pool": params.pool_id,
                 "parent": params.parent,
@@ -142,7 +167,12 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             .await
         }
         RpcRequest::FileDelete(params) => delete_file(&state, params, request_id).await,
-        RpcRequest::FileWriteOpen(params) => {
+        RpcRequest::FileWriteOpen(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_write_open")
+            {
+                return *response;
+            }
             let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
             let sessions = Arc::clone(&state.files);
             run_file(
@@ -175,7 +205,12 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             })
             .await
         }
-        RpcRequest::FileReadOpen(params) => {
+        RpcRequest::FileReadOpen(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_read_open")
+            {
+                return *response;
+            }
             let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
             let sessions = Arc::clone(&state.files);
             run_file(
@@ -267,11 +302,12 @@ where
 /// 再交给阻塞的文件模块。票据校验失败不会消费票据。
 async fn delete_file(
     state: &HelperState,
-    params: ovonas_common::rpc::FileDeleteParams,
+    mut params: ovonas_common::rpc::FileDeleteParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
     use ovonas_common::rpc::{file_delete_digest, file_target};
 
+    resolve_file_identity(state, &mut params.identity)?;
     let target = file_target(&params.pool_id, &params.path);
     let digest = file_delete_digest(&params.pool_id, &params.path);
     if let Err(error) = state.tickets.verify_and_consume(
@@ -301,6 +337,127 @@ async fn delete_file(
         files::delete(params)
     })
     .await
+}
+
+fn identity_put(
+    state: &HelperState,
+    params: IdentityPutParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let entry = params.entry;
+    let detail = serde_json::json!({
+        "user_id": entry.user_id,
+        "uid": entry.uid,
+        "gid": entry.gid,
+        "username": entry.username,
+    });
+    match state.identity.put(entry) {
+        Ok(entry) => {
+            audit_rpc(
+                state,
+                request_id,
+                "identity_put",
+                AuditOutcome::Success,
+                Some(detail),
+            );
+            Ok(RpcResult::Identity(IdentityOperationResult::Entry(entry)))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "identity_put",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+fn identity_remove(
+    state: &HelperState,
+    params: IdentityRemoveParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    match state.identity.remove(params.user_id) {
+        Ok(()) => {
+            audit_rpc(
+                state,
+                request_id,
+                "identity_remove",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "user_id": params.user_id })),
+            );
+            Ok(RpcResult::Identity(IdentityOperationResult::Removed))
+        }
+        Err(problem) => Err(problem),
+    }
+}
+
+fn identity_list(
+    state: &HelperState,
+    _params: IdentityListParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let entries = state.identity.list();
+    audit_rpc(
+        state,
+        request_id,
+        "identity_list",
+        AuditOutcome::Success,
+        Some(serde_json::json!({ "entries": entries.len() })),
+    );
+    Ok(RpcResult::Identity(IdentityOperationResult::Listing(
+        entries,
+    )))
+}
+
+/// 分发层封装：映射校验失败时写审计并直接返回 denied 响应。
+fn resolve_or_deny(
+    state: &HelperState,
+    identity: &mut FileIdentity,
+    request_id: RequestId,
+    method: &'static str,
+) -> Result<(), Box<Response>> {
+    match resolve_file_identity(state, identity) {
+        Ok(()) => Ok(()),
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(Box::new(Response::denied(
+                request_id,
+                problem.with_trace(request_id.to_string()),
+            )))
+        }
+    }
+}
+
+/// 文件 RPC 的统一入口：用 Helper 自己的映射表覆盖 Core 传来的 uid/gid。
+fn resolve_file_identity(state: &HelperState, identity: &mut FileIdentity) -> Result<(), Problem> {
+    let entry = state.identity.get(identity.user_id)?;
+    // 客户端声明的 uid/gid 必须与映射一致；不一致说明 Core 与 Helper 状态漂移。
+    if (identity.uid != 0 && identity.uid != entry.uid)
+        || (identity.gid != 0 && identity.gid != entry.gid)
+    {
+        return Err(Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "文件请求声明的 UID/GID 与 Helper 映射不一致",
+        )
+        .with_detail(format!(
+            "user_id={} 请求 uid={} gid={}，映射 uid={} gid={}",
+            identity.user_id, identity.uid, identity.gid, entry.uid, entry.gid
+        )));
+    }
+    identity.uid = entry.uid;
+    identity.gid = entry.gid;
+    identity.username = Some(entry.username);
+    Ok(())
 }
 
 /// 执行一个阻塞的文件操作，并写 Helper 审计。
@@ -817,6 +974,7 @@ async fn create_pool(
     params: StorageCreatePoolParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
     let filesystem = storage::parse_filesystem(params.filesystem);
     let devices = storage::parse_devices(&params.devices)?;
     let profiles = storage::parse_profiles(
@@ -874,6 +1032,7 @@ async fn import_pool(
     params: StorageImportPoolParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
     let filesystem = storage::parse_filesystem(params.filesystem);
     let devices = storage::parse_devices(&params.devices)?;
     let profiles = storage::parse_profiles(
@@ -957,6 +1116,7 @@ async fn mount_pool(
     params: StorageMountParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
     let filesystem = storage::parse_filesystem(params.filesystem);
     let devices = storage::parse_devices(&params.devices)?;
     let plan = MountPlan::new(
@@ -1010,6 +1170,7 @@ async fn unmount_pool(
     params: StorageUnmountParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
     let plan = UnmountPlan::from_mount(params.pool_name.trim(), params.mount_path.as_str())
         .map_err(storage_problem)?;
     let planned = PlannedOperation::new(
@@ -1049,6 +1210,7 @@ async fn scrub_pool(
     params: StorageScrubParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
     let plan = ScrubPlan::new(params.fs_uuid.trim(), params.mount_path.as_str())
         .map_err(storage_problem)?;
     let planned = PlannedOperation::new(
@@ -1092,6 +1254,7 @@ async fn destroy_pool(
     params: StorageDestroyPoolParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
     let pool_id = PoolId::from_str(params.pool_id.trim()).map_err(|_| {
         Problem::new(codes::VALIDATION, "pool_id 不是合法的 UUID")
             .with_detail(params.pool_id.clone())

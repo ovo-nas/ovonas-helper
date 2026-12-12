@@ -219,6 +219,7 @@ fn harness_with(host: FixtureHost, outputs: Vec<CommandOutput>) -> Harness {
         executor: executor.clone(),
         host: Arc::new(host),
         files: Arc::new(ovonas_helper::files::FileSessions::default()),
+        identity: Arc::new(ovonas_helper::identity::IdentityMap::in_memory()),
     });
     Harness {
         state,

@@ -18,6 +18,7 @@ pub mod network;
 pub mod policy;
 pub mod service;
 pub mod services;
+pub mod smb;
 pub mod storage;
 pub mod system;
 pub mod throttle;

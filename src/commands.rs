@@ -40,6 +40,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "findmnt",
     "smartctl",
     "e2fsck",
+    "smbcontrol",
 ];
 
 /// 不允许出现在参数里的空白/控制字符（argv 原样传递，但仍拒绝明显的异常输入）。
@@ -149,6 +150,7 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "findmnt" => validate_findmnt(&spec.args),
         "smartctl" => validate_smartctl(&spec.args),
         "e2fsck" => validate_e2fsck(&spec.args),
+        "smbcontrol" => validate_smbcontrol(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
         other => Err(rejected(format!("程序 {other} 不在白名单内"))),
     }
@@ -757,6 +759,17 @@ impl CommandExecutor for RecordingExecutor {
     }
 }
 
+fn validate_smbcontrol(args: &[String]) -> Result<(), Problem> {
+    const ALLOWED: &[&str] = &["reload-config"];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.len() != 2 || !matches!(args[0], "smbd" | "all") || !ALLOWED.contains(&args[1]) {
+        return Err(rejected(
+            "smbcontrol 只允许 `smbcontrol smbd reload-config` 或 `smbcontrol all reload-config`",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,13 +781,21 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 10);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 11);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),
                 "{program} 不得出现在白名单"
             );
         }
+    }
+
+    #[test]
+    fn smbcontrol_only_allows_reload() {
+        assert!(validate_smbcontrol(&["smbd".into(), "reload-config".into()]).is_ok());
+        assert!(validate_smbcontrol(&["all".into(), "reload-config".into()]).is_ok());
+        assert!(validate_smbcontrol(&["smbd".into(), "shutdown".into()]).is_err());
+        assert!(validate_smbcontrol(&["smbd".into()]).is_err());
     }
 
     #[test]

@@ -18,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 use ovonas_helper::audit::AuditLog;
 use ovonas_helper::identity::IdentityMap;
 use ovonas_helper::service::{HelperState, dispatch};
+use ovonas_helper::smb::SmbSettings;
 use ovonas_helper::throttle::AuthThrottle;
 
 #[derive(Debug, Parser)]
@@ -78,6 +79,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
         ),
         identity,
+        SmbSettings {
+            config_dir: config.shares.smb_config_dir.clone(),
+            include_file: config.shares.smb_include_file.clone(),
+            workgroup: config.shares.smb_workgroup.clone(),
+        },
     ));
 
     tracing::info!(

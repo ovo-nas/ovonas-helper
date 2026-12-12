@@ -35,6 +35,7 @@ use crate::audit::AuditLog;
 use crate::commands::{CommandExecutor, RealExecutor, validate_commands};
 use crate::files::{self, FileSessions};
 use crate::identity::IdentityMap;
+use crate::smb::{self, SmbSettings};
 use crate::storage::{
     self, DEFAULT_TIMEOUT, PlannedOperation, SkipRules, WIPE_TIMEOUT, ensure_device_unlocked,
     ensure_fs_uuid_present, ensure_mount_point_free, ensure_mount_point_present,
@@ -58,6 +59,8 @@ pub struct HelperState {
     pub files: Arc<FileSessions>,
     /// Helper 自己持有的 user_id → 宿主机 UID/GID 映射。
     pub identity: Arc<IdentityMap>,
+    /// Samba include 文件参数。
+    pub smb: SmbSettings,
 }
 
 impl HelperState {
@@ -69,6 +72,7 @@ impl HelperState {
         audit: AuditLog,
         throttle: AuthThrottle,
         identity: IdentityMap,
+        smb: SmbSettings,
     ) -> Self {
         Self {
             verifier,
@@ -80,6 +84,7 @@ impl HelperState {
             host: Arc::new(RealHost::new()),
             files: Arc::new(FileSessions::default()),
             identity: Arc::new(identity),
+            smb,
         }
     }
 }
@@ -116,6 +121,7 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::IdentityPut(params) => identity_put(&state, params, request_id),
         RpcRequest::IdentityRemove(params) => identity_remove(&state, params, request_id),
         RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
+        RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::StorageListDevices(params) => {
             list_storage_devices(&state, params, request_id).await
         }
@@ -167,6 +173,18 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             .await
         }
         RpcRequest::FileDelete(params) => delete_file(&state, params, request_id).await,
+        RpcRequest::FileTrash(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_trash")
+            {
+                return *response;
+            }
+            let detail = serde_json::json!({ "pool": params.pool_id, "path": params.path });
+            run_file(&state, request_id, "file_trash", Some(detail), move || {
+                files::trash(params)
+            })
+            .await
+        }
         RpcRequest::FileWriteOpen(mut params) => {
             if let Err(response) =
                 resolve_or_deny(&state, &mut params.identity, request_id, "file_write_open")
@@ -233,6 +251,22 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             let sessions = Arc::clone(&state.files);
             run_file(&state, request_id, "file_read_close", None, move || {
                 files::read_close(params, &sessions)
+            })
+            .await
+        }
+        RpcRequest::FileRename(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_rename")
+            {
+                return *response;
+            }
+            let detail = serde_json::json!({
+                "pool": params.pool_id,
+                "from": params.from,
+                "to": params.to,
+            });
+            run_file(&state, request_id, "file_rename", Some(detail), move || {
+                files::rename(params)
             })
             .await
         }
@@ -337,6 +371,41 @@ async fn delete_file(
         files::delete(params)
     })
     .await
+}
+
+async fn smb_apply(
+    state: &HelperState,
+    params: ovonas_common::rpc::SmbApplyParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let enabled = params.enabled;
+    let count = params.shares.len();
+    match smb::apply(&state.smb, state.executor.as_ref(), params).await {
+        Ok(result) => {
+            audit_rpc(
+                state,
+                request_id,
+                "smb_apply",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "enabled": enabled,
+                    "shares": count,
+                    "reloaded": result.reloaded,
+                })),
+            );
+            Ok(RpcResult::Smb(result))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "smb_apply",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
 }
 
 fn identity_put(

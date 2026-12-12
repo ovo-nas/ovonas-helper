@@ -29,10 +29,10 @@ use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
     FileListResult, FileMkdirParams, FileOperationResult, FileReadChunkParams, FileReadChunkResult,
-    FileReadCloseParams, FileReadOpenParams, FileReadOpenResult, FileStatParams,
-    FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult, FileWriteCloseParams,
-    FileWriteOpenParams, FileWriteOpenResult, decode_file_chunk, encode_file_chunk,
-    file_delete_digest, file_target,
+    FileReadCloseParams, FileReadOpenParams, FileReadOpenResult, FileRenameParams,
+    FileRenameResult, FileStatParams, FileTrashParams, FileWriteAbortParams, FileWriteChunkParams,
+    FileWriteChunkResult, FileWriteCloseParams, FileWriteOpenParams, FileWriteOpenResult,
+    decode_file_chunk, encode_file_chunk, file_delete_digest, file_target,
 };
 use ovonas_storage::host::RealHost;
 use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
@@ -597,9 +597,65 @@ pub fn mkdir(params: FileMkdirParams) -> Result<FileOperationResult, Problem> {
     )))
 }
 
-/// 删除到回收站。
-pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> {
+/// 重命名/移动（同一存储池内，原子操作）。
+pub fn rename(params: FileRenameParams) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
+    let from_components = relative_components(&params.from)?;
+    let to_components = relative_components(&params.to)?;
+    if from_components.is_empty() || to_components.is_empty() {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "源路径和目标路径都不能是池根",
+        ));
+    }
+    let root = open_root(&params.mount_path)?;
+    let (from_parent, from_name) = open_parent(&root, &from_components)?;
+    let (to_parent, to_name) = open_parent(&root, &to_components)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+
+    if !params.overwrite {
+        match fstatat(
+            to_parent.as_fd(),
+            to_name.as_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => {
+                return Err(Problem::new(codes::FILE_CONFLICT, "目标已存在").with_detail(to_name));
+            }
+            Err(nix::Error::ENOENT) => {}
+            Err(error) => return Err(map_nix(error, "检查目标路径")),
+        }
+    }
+
+    let result = if params.overwrite {
+        rustix::fs::renameat(
+            from_parent.as_fd(),
+            from_name.as_str(),
+            to_parent.as_fd(),
+            to_name.as_str(),
+        )
+    } else {
+        rustix::fs::renameat_with(
+            from_parent.as_fd(),
+            from_name.as_str(),
+            to_parent.as_fd(),
+            to_name.as_str(),
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+    };
+    result.map_err(|error| match error {
+        rustix::io::Errno::EXIST => Problem::new(codes::FILE_CONFLICT, "目标已存在"),
+        other => map_io(other.into(), "重命名失败"),
+    })?;
+
+    let stat = stat_at(&to_parent, &to_name)?;
+    Ok(FileOperationResult::Renamed(FileRenameResult {
+        entry: entry_from_stat(&to_name, &stat, None),
+    }))
+}
+
+/// 删除到回收站（先校验一次性票据，供 HTTP API / CLI 使用）。
+pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> {
     if params.ticket.op != ovonas_common::rpc::OperationKind::FileDelete {
         return Err(Problem::new(
             codes::RPC_TARGET_MISMATCH,
@@ -615,7 +671,17 @@ pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> 
             "票据目标或摘要与删除路径不一致",
         ));
     }
+    trash(FileTrashParams {
+        pool_id: params.pool_id,
+        mount_path: params.mount_path,
+        path: params.path,
+        identity: params.identity,
+    })
+}
 
+/// 移到回收站（不带票据；WebDAV/FTP 已认证会话使用）。
+pub fn trash(params: FileTrashParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
     let components = relative_components(&params.path)?;
     let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     if components.first().is_some_and(|first| first == TRASH_DIR) {
@@ -640,7 +706,6 @@ pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> 
     .map_err(|error| map_nix(error, "移动到回收站"))?;
 
     let trashed_to = format!("{TRASH_DIR}/{}/{}", params.identity.uid, trash_name);
-    // 元数据用于将来恢复：原路径、时间、大小、属主。写失败不影响删除本身。
     let metadata = serde_json::json!({
         "original_path": params.path,
         "trashed_to": trashed_to,
@@ -1125,8 +1190,23 @@ mod tests {
         )
         .expect("close read");
 
+        // rename -> docs/b.txt
+        let renamed = rename(FileRenameParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            from: "docs/a.txt".to_owned(),
+            to: "docs/b.txt".to_owned(),
+            overwrite: false,
+            identity: identity.clone(),
+        })
+        .expect("rename");
+        let FileOperationResult::Renamed(renamed) = renamed else {
+            panic!("rename result")
+        };
+        assert_eq!(renamed.entry.name, "b.txt");
+
         // delete -> trash
-        let path = "docs/a.txt".to_owned();
+        let path = "docs/b.txt".to_owned();
         let target = file_target("pool-1", &path);
         let digest = file_delete_digest("pool-1", &path);
         let result = delete(FileDeleteParams {
@@ -1166,7 +1246,7 @@ mod tests {
         let meta: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(meta_file.path()).expect("read meta"))
                 .expect("json");
-        assert_eq!(meta["original_path"], "docs/a.txt");
+        assert_eq!(meta["original_path"], "docs/b.txt");
     }
 
     #[test]

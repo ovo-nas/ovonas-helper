@@ -392,7 +392,7 @@ async fn get_runtime_status(
     state: &HelperState,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
-    let status = crate::runtime::status().await;
+    let status = crate::runtime::status(state.executor.as_ref()).await;
     audit_rpc(
         state,
         request_id,
@@ -408,7 +408,7 @@ async fn get_runtime_status(
 }
 
 async fn list_containers(state: &HelperState, request_id: RequestId) -> Result<RpcResult, Problem> {
-    match crate::runtime::list_containers().await {
+    match crate::runtime::list_containers(state.executor.as_ref()).await {
         Ok(list) => {
             audit_rpc(
                 state,

@@ -25,6 +25,9 @@ use ovonas_storage::CommandSpec;
 /// 单条命令输出最多保留的字节数（保留尾部，异常原因通常在后半段）。
 pub const MAX_OUTPUT_BYTES: usize = 4096;
 
+/// 需要完整读取输出（例如 `docker ps` JSON 列表）时的上限。
+pub const MAX_STREAM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
 /// 允许 Helper 执行的程序名（编译期白名单）。
 ///
 /// 注意：完全清零需要 `dd`，**不在**本列表内。Helper 宁可让任务以
@@ -43,6 +46,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "smbcontrol",
     "smbpasswd",
     "exportfs",
+    "docker",
 ];
 
 /// 不允许出现在参数里的空白/控制字符（argv 原样传递，但仍拒绝明显的异常输入）。
@@ -156,6 +160,7 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "smbcontrol" => validate_smbcontrol(&spec.args),
         "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
+        "docker" => validate_docker(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
         other => Err(rejected(format!("程序 {other} 不在白名单内"))),
     }
@@ -615,6 +620,13 @@ pub trait CommandExecutor: std::fmt::Debug + Send + Sync {
     ) -> CommandFuture<'a> {
         self.run(spec, timeout)
     }
+
+    /// 执行只读探针并保留更大的完整输出（`docker ps` 的容器 JSON 行）。
+    ///
+    /// 默认退回 `run`；真实执行器最多保留 [`MAX_STREAM_OUTPUT_BYTES`]。
+    fn run_large<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a> {
+        self.run(spec, timeout)
+    }
 }
 
 /// 生产执行器：`tokio::process::Command`，清空环境变量并固定 `PATH`。
@@ -630,61 +642,11 @@ impl RealExecutor {
 
 impl CommandExecutor for RealExecutor {
     fn run<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a> {
-        let spec = spec.clone();
-        Box::pin(async move {
-            if let Err(problem) = validate_command(&spec) {
-                return CommandOutput {
-                    exit_code: None,
-                    success: false,
-                    stdout: String::new(),
-                    stderr: problem.to_string(),
-                    duration: Duration::ZERO,
-                    timed_out: false,
-                };
-            }
-            let started = Instant::now();
-            let mut command = tokio::process::Command::new(&spec.program);
-            command
-                .args(&spec.args)
-                .env_clear()
-                // 固定 PATH：避免调用方环境把攻击者目录排在系统目录之前。
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .env("LC_ALL", "C")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
+        run_real(spec, timeout, MAX_OUTPUT_BYTES)
+    }
 
-            match tokio::time::timeout(timeout, command.output()).await {
-                Ok(Ok(output)) => CommandOutput {
-                    exit_code: output.status.code(),
-                    success: output.status.success(),
-                    stdout: truncate_output(&output.stdout),
-                    stderr: truncate_output(&output.stderr),
-                    duration: started.elapsed(),
-                    timed_out: false,
-                },
-                Ok(Err(error)) => CommandOutput {
-                    exit_code: None,
-                    success: false,
-                    stdout: String::new(),
-                    stderr: format!("无法执行 {}：{error}", spec.program),
-                    duration: started.elapsed(),
-                    timed_out: false,
-                },
-                Err(_) => {
-                    // `command.output()` 的 future 被丢弃，`kill_on_drop` 终止子进程。
-                    CommandOutput {
-                        exit_code: None,
-                        success: false,
-                        stdout: String::new(),
-                        stderr: format!("命令超时（{} 秒）", timeout.as_secs()),
-                        duration: started.elapsed(),
-                        timed_out: true,
-                    }
-                }
-            }
-        })
+    fn run_large<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a> {
+        run_real(spec, timeout, MAX_STREAM_OUTPUT_BYTES)
     }
 
     fn run_with_stdin<'a>(
@@ -695,6 +657,64 @@ impl CommandExecutor for RealExecutor {
     ) -> CommandFuture<'a> {
         run_with_stdin_inner(spec, stdin, timeout)
     }
+}
+
+fn run_real<'a>(spec: &'a CommandSpec, timeout: Duration, limit: usize) -> CommandFuture<'a> {
+    let spec = spec.clone();
+    Box::pin(async move {
+        if let Err(problem) = validate_command(&spec) {
+            return CommandOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+                stderr: problem.to_string(),
+                duration: Duration::ZERO,
+                timed_out: false,
+            };
+        }
+        let started = Instant::now();
+        let mut command = tokio::process::Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .env_clear()
+            // 固定 PATH：避免调用方环境把攻击者目录排在系统目录之前。
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        match tokio::time::timeout(timeout, command.output()).await {
+            Ok(Ok(output)) => CommandOutput {
+                exit_code: output.status.code(),
+                success: output.status.success(),
+                stdout: truncate_output_limit(&output.stdout, limit),
+                stderr: truncate_output_limit(&output.stderr, limit),
+                duration: started.elapsed(),
+                timed_out: false,
+            },
+            Ok(Err(error)) => CommandOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+                stderr: format!("无法执行 {}：{error}", spec.program),
+                duration: started.elapsed(),
+                timed_out: false,
+            },
+            Err(_) => {
+                // `command.output()` 的 future 被丢弃，`kill_on_drop` 终止子进程。
+                CommandOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: format!("命令超时（{} 秒）", timeout.as_secs()),
+                    duration: started.elapsed(),
+                    timed_out: true,
+                }
+            }
+        }
+    })
 }
 
 fn run_with_stdin_inner<'a>(
@@ -775,11 +795,15 @@ fn run_with_stdin_inner<'a>(
 
 /// 截断输出：保留尾部（通常包含真正的错误原因），并按字符边界切分。
 fn truncate_output(bytes: &[u8]) -> String {
+    truncate_output_limit(bytes, MAX_OUTPUT_BYTES)
+}
+
+fn truncate_output_limit(bytes: &[u8], limit: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
-    if text.len() <= MAX_OUTPUT_BYTES {
+    if text.len() <= limit {
         return text.trim_end().to_owned();
     }
-    let mut start = text.len() - MAX_OUTPUT_BYTES;
+    let mut start = text.len() - limit;
     while start < text.len() && !text.is_char_boundary(start) {
         start += 1;
     }
@@ -861,6 +885,23 @@ impl CommandExecutor for RecordingExecutor {
     }
 }
 
+fn validate_docker(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let allowed: &[&[&str]] = &[
+        &["version", "--format", "{{.Client.Version}}"],
+        &["version", "--format", "{{.Server.Version}}"],
+        &["compose", "version", "--short"],
+        &["ps", "-a", "--format", "{{json .}}"],
+    ];
+    if allowed.iter().any(|candidate| args == *candidate) {
+        Ok(())
+    } else {
+        Err(rejected(
+            "docker 只允许只读探针：version / compose version / ps -a --format {{json .}}",
+        ))
+    }
+}
+
 fn validate_smbpasswd(args: &[String]) -> Result<(), Problem> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args.len() != 3 || args[0] != "-a" || args[1] != "-s" {
@@ -911,13 +952,37 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 13);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 14);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),
                 "{program} 不得出现在白名单"
             );
         }
+    }
+
+    #[test]
+    fn docker_only_allows_read_only_probes() {
+        assert!(
+            validate_docker(&[
+                "version".into(),
+                "--format".into(),
+                "{{.Client.Version}}".into()
+            ])
+            .is_ok()
+        );
+        assert!(
+            validate_docker(&[
+                "ps".into(),
+                "-a".into(),
+                "--format".into(),
+                "{{json .}}".into()
+            ])
+            .is_ok()
+        );
+        assert!(validate_docker(&["exec".into(), "x".into()]).is_err());
+        assert!(validate_docker(&["run".into(), "--privileged".into(), "alpine".into()]).is_err());
+        assert!(validate_docker(&["ps".into()]).is_err());
     }
 
     #[test]

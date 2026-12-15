@@ -9,36 +9,31 @@ use std::time::Duration;
 use chrono::Utc;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{ComposeStatus, ContainerInfo, ContainerList, RuntimeStatus};
+use ovonas_storage::CommandSpec;
 use serde_json::Value;
+
+use crate::commands::CommandExecutor;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 
-async fn run(args: &[&str]) -> Option<(bool, String)> {
-    let mut command = tokio::process::Command::new("docker");
-    command
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+async fn run(executor: &dyn CommandExecutor, args: &[&str]) -> Option<(bool, String)> {
+    // 固定 argv 经统一白名单执行器执行：不经 shell、无外部环境、参数由
+    // `commands::validate_docker` 限定为只读探针。
+    let spec = CommandSpec::new("docker").args(args.iter().copied());
+    let output = executor.run_large(&spec, TIMEOUT).await;
+    // 没有退出码代表无法启动或超时；按“未检测到”处理，保持旧行为。
+    output.exit_code?;
+    let stdout = output.stdout.trim().to_owned();
+    let stderr = output.stderr.trim().to_owned();
     let message = if stdout.is_empty() { stderr } else { stdout };
-    Some((output.status.success(), message))
+    Some((output.success, message))
 }
 
 /// 探测 Docker Engine / Compose Plugin；任何失败都只降级为“未安装/未运行”。
-pub async fn status() -> RuntimeStatus {
+pub async fn status(executor: &dyn CommandExecutor) -> RuntimeStatus {
     let checked_at = Some(Utc::now());
-    let client = run(&["version", "--format", "{{.Client.Version}}"]).await;
+    let client = run(executor, &["version", "--format", "{{.Client.Version}}"]).await;
     let Some((client_ok, client_version)) = client else {
         return RuntimeStatus {
             runtime: None,
@@ -71,13 +66,13 @@ pub async fn status() -> RuntimeStatus {
         };
     }
 
-    let server = run(&["version", "--format", "{{.Server.Version}}"]).await;
+    let server = run(executor, &["version", "--format", "{{.Server.Version}}"]).await;
     let (running, version) = match server {
         Some((true, value)) if !value.is_empty() => (true, Some(value)),
         _ => (false, Some(client_version)),
     };
 
-    let compose = run(&["compose", "version", "--short"])
+    let compose = run(executor, &["compose", "version", "--short"])
         .await
         .and_then(|(ok, value)| {
             (ok && !value.is_empty()).then_some(ComposeStatus {
@@ -107,8 +102,8 @@ pub async fn status() -> RuntimeStatus {
 }
 
 /// 列出全部容器（包括未登记的；`app_id` 仅从 `ovonas.app` 标签解析）。
-pub async fn list_containers() -> Result<ContainerList, Problem> {
-    let Some((ok, output)) = run(&["ps", "-a", "--format", "{{json .}}"]).await else {
+pub async fn list_containers(executor: &dyn CommandExecutor) -> Result<ContainerList, Problem> {
+    let Some((ok, output)) = run(executor, &["ps", "-a", "--format", "{{json .}}"]).await else {
         return Err(Problem::new(codes::UNAVAILABLE, "无法执行 docker ps"));
     };
     if !ok {
@@ -179,6 +174,26 @@ pub fn parse_ps(output: &str) -> Vec<ContainerInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn status_uses_whitelisted_executor() {
+        let executor = crate::commands::RecordingExecutor::with_outputs([
+            crate::commands::CommandOutput::with_stdout("24.0.7"),
+            crate::commands::CommandOutput::with_stdout("24.0.7"),
+            crate::commands::CommandOutput::with_stdout("2.24.6"),
+        ]);
+        let status = status(&executor).await;
+        assert!(status.installed);
+        assert!(status.running);
+        assert_eq!(status.version.as_deref(), Some("24.0.7"));
+        assert_eq!(executor.call_count(), 3);
+        assert!(
+            executor
+                .last_command()
+                .unwrap_or_default()
+                .starts_with("docker ")
+        );
+    }
 
     #[test]
     fn parses_ps_json_lines() {

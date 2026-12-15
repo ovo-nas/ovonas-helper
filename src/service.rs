@@ -64,11 +64,14 @@ pub struct HelperState {
     pub smb: SmbSettings,
     /// NFS exports 文件参数。
     pub nfs: NfsSettings,
+    /// `config.toml` 路径（设置写回由 Helper 以 root 完成）。
+    pub config_path: std::path::PathBuf,
 }
 
 impl HelperState {
     /// 生产环境的默认执行器与宿主机视图。
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn with_system(
         verifier: Arc<dyn PasswordVerifier>,
         tickets: TicketSigner,
@@ -77,6 +80,7 @@ impl HelperState {
         identity: IdentityMap,
         smb: SmbSettings,
         nfs: NfsSettings,
+        config_path: std::path::PathBuf,
     ) -> Self {
         Self {
             verifier,
@@ -90,6 +94,7 @@ impl HelperState {
             identity: Arc::new(identity),
             smb,
             nfs,
+            config_path,
         }
     }
 }
@@ -129,6 +134,7 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
+        RpcRequest::ConfigPatch(params) => config_patch(&state, params, request_id).await,
         RpcRequest::GetRuntimeStatus(_) => get_runtime_status(&state, request_id).await,
         RpcRequest::RuntimeListContainers(_) => list_containers(&state, request_id).await,
         RpcRequest::StorageListDevices(params) => {
@@ -490,6 +496,39 @@ async fn smb_apply(
                 state,
                 request_id,
                 "smb_apply",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn config_patch(
+    state: &HelperState,
+    params: ovonas_common::rpc::ConfigPatchParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let path = state.config_path.clone();
+    match crate::config::apply(&path, &params.patch) {
+        Ok(result) => {
+            audit_rpc(
+                state,
+                request_id,
+                "config_patch",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "updated": result.updated,
+                    "restart_required": result.restart_required,
+                })),
+            );
+            Ok(RpcResult::Config(Box::new(result)))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "config_patch",
                 AuditOutcome::Failure,
                 Some(serde_json::json!({ "code": problem.code })),
             );

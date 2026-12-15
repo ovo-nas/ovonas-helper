@@ -222,6 +222,7 @@ fn harness_with(host: FixtureHost, outputs: Vec<CommandOutput>) -> Harness {
         identity: Arc::new(ovonas_helper::identity::IdentityMap::in_memory()),
         smb: ovonas_helper::smb::SmbSettings::default(),
         nfs: ovonas_helper::nfs::NfsSettings::default(),
+        config_path: dir.path().join("config.toml"),
     });
     Harness {
         state,

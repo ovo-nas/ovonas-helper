@@ -89,6 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             exports_dir: config.shares.nfs_exports_dir.clone(),
             exports_file: config.shares.nfs_exports_file.clone(),
         },
+        args.config.clone(),
     ));
 
     tracing::info!(

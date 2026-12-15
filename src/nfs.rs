@@ -154,6 +154,12 @@ fn sanitize_clients(value: &str) -> Result<Vec<String>, Problem> {
     if value.is_empty() {
         return Err(Problem::new(codes::VALIDATION, "NFS 客户端列表不能为空"));
     }
+    if value.chars().any(char::is_control) {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "NFS 客户端列表不能包含控制字符",
+        ));
+    }
     let mut out = Vec::new();
     for token in value.split_whitespace() {
         if token.len() > 64

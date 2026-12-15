@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod commands;
+pub mod config;
 pub mod dependencies;
 pub mod files;
 pub mod identity;

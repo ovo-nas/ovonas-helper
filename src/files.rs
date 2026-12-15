@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
@@ -45,6 +45,108 @@ const SESSION_MAX: usize = 64;
 const DEFAULT_LIMIT: u32 = 1000;
 const MAX_LIMIT: u32 = 5000;
 const TRASH_DIR: &str = ".ovonas-trash";
+/// 进程内路径锁：短操作通过全局互斥串行化；上传会话以 lease 形式占住目标路径，
+/// 防止并发覆盖、重命名或删除正在写入的文件（ADR-0011）。
+fn op_guard() -> MutexGuard<'static, ()> {
+    static OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    OP_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn lease_map() -> &'static Mutex<HashMap<String, String>> {
+    static LEASES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lease_key(mount_path: &str, path: &str) -> String {
+    format!(
+        "{}\0{}",
+        mount_path.trim_end_matches('/'),
+        path.trim().trim_matches('/')
+    )
+}
+
+fn lease_parts(key: &str) -> Option<(&str, &str)> {
+    key.split_once('\0')
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    elements_overlap(left, right)
+}
+
+fn elements_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || (a.starts_with(b) && a.as_bytes().get(b.len()) == Some(&b'/'))
+        || (b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b'/'))
+}
+
+fn leases_conflict(mount_path: &str, path: &str) -> bool {
+    let mount = mount_path.trim_end_matches('/');
+    let path = path.trim().trim_matches('/');
+    let map = lease_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    map.keys().any(|key| {
+        lease_parts(key).is_some_and(|(lease_mount, lease_path)| {
+            lease_mount == mount && paths_overlap(lease_path, path)
+        })
+    })
+}
+
+fn ensure_no_leases(mount_path: &str, path: &str) -> Result<(), Problem> {
+    if leases_conflict(mount_path, path) {
+        return Err(Problem::new(
+            codes::FILE_CONFLICT,
+            "该路径正在上传或写入，请稍后重试",
+        ));
+    }
+    Ok(())
+}
+
+struct LeaseGuard {
+    key: String,
+    armed: bool,
+}
+
+impl LeaseGuard {
+    fn new(mount_path: &str, path: &str, owner: &str) -> Result<Self, Problem> {
+        if leases_conflict(mount_path, path) {
+            return Err(Problem::new(
+                codes::FILE_CONFLICT,
+                "该路径正在上传或写入，请稍后重试",
+            ));
+        }
+        let key = lease_key(mount_path, path);
+        let mut map = lease_map()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        map.insert(key.clone(), owner.to_owned());
+        Ok(Self { key, armed: true })
+    }
+
+    fn transfer(&mut self) -> String {
+        self.armed = false;
+        self.key.clone()
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_lease(&self.key);
+        }
+    }
+}
+
+fn release_lease(key: &str) {
+    let mut map = lease_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    map.remove(key);
+}
+
 const UPLOAD_PREFIX: &str = ".ovonas-upload-";
 
 /// 文件传输会话表。会话只存在于 Helper 进程内，重启即失效。
@@ -110,10 +212,12 @@ struct WriteSession {
     overwrite: bool,
     last_used: Instant,
     finalized: bool,
+    lease_key: String,
 }
 
 impl Drop for WriteSession {
     fn drop(&mut self) {
+        release_lease(&self.lease_key);
         if self.finalized {
             return;
         }
@@ -599,6 +703,13 @@ pub fn mkdir(params: FileMkdirParams) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
     let name = single_component(&params.name)?;
     let parents = relative_components(&params.parent)?;
+    let _op = op_guard();
+    let target = if params.parent.trim_matches('/').is_empty() {
+        name.clone()
+    } else {
+        format!("{}/{}", params.parent.trim_matches('/'), name)
+    };
+    ensure_no_leases(&params.mount_path, &target)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
     let root = open_root(&params.mount_path)?;
     let parent = open_dir_chain(&root, &parents)?;
@@ -627,6 +738,9 @@ pub fn rename(params: FileRenameParams) -> Result<FileOperationResult, Problem> 
             "源路径和目标路径都不能是池根",
         ));
     }
+    let _op = op_guard();
+    ensure_no_leases(&params.mount_path, &params.from)?;
+    ensure_no_leases(&params.mount_path, &params.to)?;
     let root = open_root(&params.mount_path)?;
     let (from_parent, from_name) = open_parent(&root, &from_components)?;
     let (to_parent, to_name) = open_parent(&root, &to_components)?;
@@ -702,6 +816,8 @@ pub fn delete(params: FileDeleteParams) -> Result<FileOperationResult, Problem> 
 pub fn trash(params: FileTrashParams) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
     let components = relative_components(&params.path)?;
+    let _op = op_guard();
+    ensure_no_leases(&params.mount_path, &params.path)?;
     let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     if components.first().is_some_and(|first| first == TRASH_DIR) {
         return Err(Problem::new(codes::FORBIDDEN, "不能直接操作回收站目录"));
@@ -810,6 +926,9 @@ pub fn write_open(
     if components.is_empty() {
         return Err(Problem::new(codes::FILE_PATH_INVALID, "上传路径不能是池根"));
     }
+    let _op = op_guard();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut lease = LeaseGuard::new(&params.mount_path, &params.path, &session_id)?;
     let (parent, final_name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
 
@@ -844,7 +963,6 @@ pub fn write_open(
     let mut table = sessions.lock();
     FileSessions::cleanup(&mut table);
     FileSessions::can_open(&table)?;
-    let session_id = uuid::Uuid::new_v4().to_string();
     table.writes.insert(
         session_id.clone(),
         WriteSession {
@@ -860,6 +978,7 @@ pub fn write_open(
             overwrite: params.overwrite,
             last_used: Instant::now(),
             finalized: false,
+            lease_key: lease.transfer(),
         },
     );
     Ok(FileOperationResult::WriteOpen(FileWriteOpenResult {
@@ -904,6 +1023,7 @@ pub fn write_close(
     params: FileWriteCloseParams,
     sessions: &FileSessions,
 ) -> Result<FileOperationResult, Problem> {
+    let _op = op_guard();
     let mut table = sessions.lock();
     FileSessions::cleanup(&mut table);
     let mut session = table
@@ -958,6 +1078,7 @@ pub fn write_abort(
     params: FileWriteAbortParams,
     sessions: &FileSessions,
 ) -> Result<FileOperationResult, Problem> {
+    let _op = op_guard();
     let mut table = sessions.lock();
     // Drop 会 unlink 临时文件。
     table.writes.remove(&params.session_id);
@@ -1339,5 +1460,103 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn upload_lease_blocks_concurrent_overwrite_and_parent_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        let identity = identity();
+        let sessions = FileSessions::default();
+
+        mkdir(FileMkdirParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            parent: String::new(),
+            name: "docs".to_owned(),
+            identity: identity.clone(),
+        })
+        .expect("mkdir");
+
+        let open_params = |path: &str| FileWriteOpenParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            path: path.to_owned(),
+            overwrite: true,
+            mode: None,
+            identity: identity.clone(),
+        };
+        let FileOperationResult::WriteOpen(open) =
+            write_open(open_params("docs/a.txt"), &sessions).expect("open")
+        else {
+            panic!("open")
+        };
+
+        // 同一路径的第二个上传必须冲突。
+        let error = write_open(open_params("docs/a.txt"), &sessions).expect_err("locked");
+        assert_eq!(error.code, codes::FILE_CONFLICT);
+
+        // 父目录重命名、删除也必须被活动租约阻止。
+        let error = rename(FileRenameParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            from: "docs".to_owned(),
+            to: "docs2".to_owned(),
+            overwrite: false,
+            identity: identity.clone(),
+        })
+        .expect_err("rename locked");
+        assert_eq!(error.code, codes::FILE_CONFLICT);
+
+        let error = trash(FileTrashParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            path: "docs".to_owned(),
+            identity: identity.clone(),
+        })
+        .expect_err("trash locked");
+        assert_eq!(error.code, codes::FILE_CONFLICT);
+
+        // 关闭上传后租约释放，路径重新可用。
+        write_chunk(
+            FileWriteChunkParams {
+                session_id: open.session_id.clone(),
+                offset: 0,
+                data: encode_file_chunk(b"data"),
+            },
+            &sessions,
+        )
+        .expect("chunk");
+        write_close(
+            FileWriteCloseParams {
+                session_id: open.session_id,
+            },
+            &sessions,
+        )
+        .expect("close");
+
+        // 租约释放后，文件名和父目录操作恢复正常。
+        let FileOperationResult::WriteOpen(open) =
+            write_open(open_params("docs/a.txt"), &sessions).expect("reopen")
+        else {
+            panic!("reopen")
+        };
+        write_abort(
+            FileWriteAbortParams {
+                session_id: open.session_id,
+            },
+            &sessions,
+        )
+        .expect("abort");
+        let renamed = rename(FileRenameParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            from: "docs".to_owned(),
+            to: "docs2".to_owned(),
+            overwrite: false,
+            identity: identity.clone(),
+        })
+        .expect("rename after release");
+        assert!(matches!(renamed, FileOperationResult::Renamed(_)));
     }
 }

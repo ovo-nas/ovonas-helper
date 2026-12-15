@@ -41,6 +41,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "smartctl",
     "e2fsck",
     "smbcontrol",
+    "smbpasswd",
 ];
 
 /// 不允许出现在参数里的空白/控制字符（argv 原样传递，但仍拒绝明显的异常输入）。
@@ -151,6 +152,7 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "smartctl" => validate_smartctl(&spec.args),
         "e2fsck" => validate_e2fsck(&spec.args),
         "smbcontrol" => validate_smbcontrol(&spec.args),
+        "smbpasswd" => validate_smbpasswd(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
         other => Err(rejected(format!("程序 {other} 不在白名单内"))),
     }
@@ -598,6 +600,18 @@ pub type CommandFuture<'a> = Pin<Box<dyn Future<Output = CommandOutput> + Send +
 pub trait CommandExecutor: std::fmt::Debug + Send + Sync {
     /// 执行一条已构造好的命令；超时后必须终止子进程。
     fn run<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a>;
+
+    /// 执行命令并把 `stdin` 写入子进程标准输入（只给 `smbpasswd -s` 这类需要密文的命令）。
+    ///
+    /// 默认实现忽略 stdin 并退回 `run`，测试执行器因此无需关心密文。
+    fn run_with_stdin<'a>(
+        &'a self,
+        spec: &'a CommandSpec,
+        _stdin: &'a [u8],
+        timeout: Duration,
+    ) -> CommandFuture<'a> {
+        self.run(spec, timeout)
+    }
 }
 
 /// 生产执行器：`tokio::process::Command`，清空环境变量并固定 `PATH`。
@@ -669,6 +683,91 @@ impl CommandExecutor for RealExecutor {
             }
         })
     }
+
+    fn run_with_stdin<'a>(
+        &'a self,
+        spec: &'a CommandSpec,
+        stdin: &'a [u8],
+        timeout: Duration,
+    ) -> CommandFuture<'a> {
+        run_with_stdin_inner(spec, stdin, timeout)
+    }
+}
+
+fn run_with_stdin_inner<'a>(
+    spec: &'a CommandSpec,
+    stdin: &'a [u8],
+    timeout: Duration,
+) -> CommandFuture<'a> {
+    let spec = spec.clone();
+    let stdin = stdin.to_vec();
+    Box::pin(async move {
+        if let Err(problem) = validate_command(&spec) {
+            return CommandOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+                stderr: problem.to_string(),
+                duration: Duration::ZERO,
+                timed_out: false,
+            };
+        }
+        let started = Instant::now();
+        let mut command = tokio::process::Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return CommandOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: format!("无法执行 {}：{error}", spec.program),
+                    duration: started.elapsed(),
+                    timed_out: false,
+                };
+            }
+        };
+        if let Some(mut pipe) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = pipe.write_all(&stdin).await;
+            let _ = pipe.shutdown().await;
+        }
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(output)) => CommandOutput {
+                exit_code: output.status.code(),
+                success: output.status.success(),
+                stdout: truncate_output(&output.stdout),
+                stderr: truncate_output(&output.stderr),
+                duration: started.elapsed(),
+                timed_out: false,
+            },
+            Ok(Err(error)) => CommandOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+                stderr: format!("等待 {} 失败：{error}", spec.program),
+                duration: started.elapsed(),
+                timed_out: false,
+            },
+            Err(_) => CommandOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+                stderr: format!("命令超时（{} 秒）", timeout.as_secs()),
+                duration: started.elapsed(),
+                timed_out: true,
+            },
+        }
+    })
 }
 
 /// 截断输出：保留尾部（通常包含真正的错误原因），并按字符边界切分。
@@ -759,6 +858,26 @@ impl CommandExecutor for RecordingExecutor {
     }
 }
 
+fn validate_smbpasswd(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.len() != 3 || args[0] != "-a" || args[1] != "-s" {
+        return Err(rejected(
+            "smbpasswd 只允许 `smbpasswd -a -s <host_user>`（密码经 stdin 传入）",
+        ));
+    }
+    let user = args[2];
+    if user.is_empty()
+        || user.len() > 64
+        || user == "root"
+        || !user
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return Err(rejected("smbpasswd 用户名不合法"));
+    }
+    Ok(())
+}
+
 fn validate_smbcontrol(args: &[String]) -> Result<(), Problem> {
     const ALLOWED: &[&str] = &["reload-config"];
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -781,7 +900,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 11);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 12);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),

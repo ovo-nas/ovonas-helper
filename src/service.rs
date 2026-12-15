@@ -122,6 +122,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::IdentityRemove(params) => identity_remove(&state, params, request_id),
         RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
+        RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
+        RpcRequest::GetRuntimeStatus(_) => get_runtime_status(&state, request_id).await,
+        RpcRequest::RuntimeListContainers(_) => list_containers(&state, request_id).await,
         RpcRequest::StorageListDevices(params) => {
             list_storage_devices(&state, params, request_id).await
         }
@@ -371,6 +374,87 @@ async fn delete_file(
         files::delete(params)
     })
     .await
+}
+
+async fn get_runtime_status(
+    state: &HelperState,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let status = crate::runtime::status().await;
+    audit_rpc(
+        state,
+        request_id,
+        "get_runtime_status",
+        AuditOutcome::Success,
+        Some(serde_json::json!({
+            "installed": status.installed,
+            "running": status.running,
+            "runtime": status.runtime,
+        })),
+    );
+    Ok(RpcResult::RuntimeStatus(status))
+}
+
+async fn list_containers(state: &HelperState, request_id: RequestId) -> Result<RpcResult, Problem> {
+    match crate::runtime::list_containers().await {
+        Ok(list) => {
+            audit_rpc(
+                state,
+                request_id,
+                "runtime_list_containers",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "count": list.items.len() })),
+            );
+            Ok(RpcResult::RuntimeContainers(list))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "runtime_list_containers",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn smb_set_password(
+    state: &HelperState,
+    params: ovonas_common::rpc::SmbSetPasswordParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    match smb::set_password(
+        &state.smb,
+        state.executor.as_ref(),
+        &state.identity,
+        params.user_id,
+        &params.password,
+    )
+    .await
+    {
+        Ok(result) => {
+            audit_rpc(
+                state,
+                request_id,
+                "smb_set_password",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "user_id": result.user_id, "username": result.username })),
+            );
+            Ok(RpcResult::SmbPassword(result))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "smb_set_password",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "user_id": params.user_id, "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
 }
 
 async fn smb_apply(

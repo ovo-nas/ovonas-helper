@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use nix::unistd::{Gid, Group, Uid, User};
 use ovonas_common::error::{Problem, codes};
-use ovonas_common::rpc::{SmbApplyParams, SmbApplyResult, SmbShareSpec};
+use ovonas_common::rpc::{SmbApplyParams, SmbApplyResult, SmbPasswordResult, SmbShareSpec};
 use ovonas_storage::CommandSpec;
+use zeroize::Zeroize;
 
 use crate::commands::CommandExecutor;
 
@@ -96,6 +97,37 @@ pub async fn apply(
         config_path: path.display().to_string(),
         reloaded,
         message,
+    })
+}
+
+/// 为映射到宿主机的用户设置 Samba 密码（`smbpasswd -a -s`）。
+pub async fn set_password(
+    settings: &SmbSettings,
+    executor: &dyn CommandExecutor,
+    identity: &crate::identity::IdentityMap,
+    user_id: i64,
+    password: &ovonas_common::secret::SecretString,
+) -> Result<SmbPasswordResult, Problem> {
+    let _ = settings;
+    let entry = identity.get(user_id)?;
+    let user = User::from_uid(Uid::from_raw(entry.uid))
+        .map_err(|error| {
+            Problem::new(codes::INTERNAL, "解析宿主机用户失败").with_detail(error.to_string())
+        })?
+        .ok_or_else(|| Problem::new(codes::FILE_IDENTITY_UNMAPPED, "宿主机用户不存在"))?;
+    let spec = CommandSpec::new("smbpasswd").args(["-a", "-s", user.name.as_str()]);
+    let mut input = format!("{0}\n{0}\n", password.expose()).into_bytes();
+    let output = executor
+        .run_with_stdin(&spec, &input, Duration::from_secs(30))
+        .await;
+    input.zeroize();
+    if !output.success {
+        return Err(Problem::new(codes::REAUTH_FAILED, "设置 Samba 密码失败")
+            .with_detail(output.stderr.trim().to_owned()));
+    }
+    Ok(SmbPasswordResult {
+        user_id,
+        username: user.name,
     })
 }
 

@@ -15,6 +15,7 @@ pub mod files;
 pub mod identity;
 pub mod metrics;
 pub mod network;
+pub mod nfs;
 pub mod policy;
 pub mod runtime;
 pub mod service;

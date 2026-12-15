@@ -35,6 +35,7 @@ use crate::audit::AuditLog;
 use crate::commands::{CommandExecutor, RealExecutor, validate_commands};
 use crate::files::{self, FileSessions};
 use crate::identity::IdentityMap;
+use crate::nfs::{self, NfsSettings};
 use crate::smb::{self, SmbSettings};
 use crate::storage::{
     self, DEFAULT_TIMEOUT, PlannedOperation, SkipRules, WIPE_TIMEOUT, ensure_device_unlocked,
@@ -61,6 +62,8 @@ pub struct HelperState {
     pub identity: Arc<IdentityMap>,
     /// Samba include 文件参数。
     pub smb: SmbSettings,
+    /// NFS exports 文件参数。
+    pub nfs: NfsSettings,
 }
 
 impl HelperState {
@@ -73,6 +76,7 @@ impl HelperState {
         throttle: AuthThrottle,
         identity: IdentityMap,
         smb: SmbSettings,
+        nfs: NfsSettings,
     ) -> Self {
         Self {
             verifier,
@@ -85,6 +89,7 @@ impl HelperState {
             files: Arc::new(FileSessions::default()),
             identity: Arc::new(identity),
             smb,
+            nfs,
         }
     }
 }
@@ -122,6 +127,7 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::IdentityRemove(params) => identity_remove(&state, params, request_id),
         RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
+        RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
         RpcRequest::GetRuntimeStatus(_) => get_runtime_status(&state, request_id).await,
         RpcRequest::RuntimeListContainers(_) => list_containers(&state, request_id).await,
@@ -484,6 +490,41 @@ async fn smb_apply(
                 state,
                 request_id,
                 "smb_apply",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn nfs_apply(
+    state: &HelperState,
+    params: ovonas_common::rpc::NfsApplyParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let enabled = params.enabled;
+    let count = params.exports.len();
+    match nfs::apply(&state.nfs, state.executor.as_ref(), params).await {
+        Ok(result) => {
+            audit_rpc(
+                state,
+                request_id,
+                "nfs_apply",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "enabled": enabled,
+                    "exports": count,
+                    "reloaded": result.reloaded,
+                })),
+            );
+            Ok(RpcResult::Nfs(result))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "nfs_apply",
                 AuditOutcome::Failure,
                 Some(serde_json::json!({ "code": problem.code })),
             );

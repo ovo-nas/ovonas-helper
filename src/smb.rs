@@ -261,3 +261,44 @@ mod tests {
         assert!(sanitize_path("/srv/../etc").is_err());
     }
 }
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+    use crate::commands::RecordingExecutor;
+    use crate::identity::IdentityMap;
+    use ovonas_common::rpc::IdentityEntry;
+    use ovonas_common::secret::SecretString;
+
+    #[tokio::test]
+    async fn sets_password_via_smbpasswd_stdin() {
+        let uid = nix::unistd::geteuid().as_raw();
+        let entry = User::from_uid(Uid::from_raw(uid))
+            .expect("nss")
+            .expect("user");
+        let identity = IdentityMap::in_memory();
+        identity
+            .put(IdentityEntry {
+                user_id: 7,
+                uid,
+                gid: uid,
+                username: entry.name.clone(),
+            })
+            .expect("map");
+        let executor = RecordingExecutor::new();
+        let result = set_password(
+            &SmbSettings::default(),
+            &executor,
+            &identity,
+            7,
+            &SecretString::new("secret"),
+        )
+        .await
+        .expect("set password");
+        assert_eq!(result.username, entry.name);
+        let calls = executor.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].spec.program, "smbpasswd");
+        assert_eq!(calls[0].spec.args, vec!["-a", "-s", entry.name.as_str()]);
+    }
+}

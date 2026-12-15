@@ -152,6 +152,7 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "smartctl" => validate_smartctl(&spec.args),
         "e2fsck" => validate_e2fsck(&spec.args),
         "smbcontrol" => validate_smbcontrol(&spec.args),
+        "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
         other => Err(rejected(format!("程序 {other} 不在白名单内"))),
@@ -874,6 +875,14 @@ fn validate_smbpasswd(args: &[String]) -> Result<(), Problem> {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
     {
         return Err(rejected("smbpasswd 用户名不合法"));
+    }
+    Ok(())
+}
+
+fn validate_exportfs(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args != ["-ra"] && args != ["-r"] {
+        return Err(rejected("exportfs 只允许 `exportfs -ra` 或 `exportfs -r`"));
     }
     Ok(())
 }

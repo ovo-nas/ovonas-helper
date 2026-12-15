@@ -66,9 +66,14 @@ impl AuditLog {
             return;
         };
 
-        if let Err(error) = writeln!(file, "{line}").and_then(|()| file.flush()) {
+        let mut record = line;
+        record.push('\n');
+        if let Err(error) = file
+            .write_all(record.as_bytes())
+            .and_then(|()| file.flush())
+        {
             tracing::error!(path = %self.path.display(), error = %error, "审计日志写入失败");
-            tracing::info!(audit = %line, "审计事件（降级输出）");
+            tracing::info!(audit = %record, "审计事件（降级输出）");
             // 句柄可能已损坏（磁盘满、只读重挂），下次重新打开。
             *guard = None;
         }
@@ -79,10 +84,31 @@ fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW：拒绝被替换成指向其它文件的符号链接。
+        options.mode(0o660).custom_flags(0o400000);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = file.metadata()?.permissions();
+        let mut mode = 0o660;
+        // 文件若由 root 创建，需让 nas 组可追加；目录已是 root:nas 0750。
+        if let Ok(Some(group)) = nix::unistd::Group::from_name("nas") {
+            let _ = nix::unistd::fchown(file.as_fd(), None, Some(group.gid));
+        } else {
+            mode = 0o666;
+        }
+        perms.set_mode(mode);
+        let _ = file.set_permissions(perms);
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

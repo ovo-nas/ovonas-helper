@@ -46,6 +46,15 @@ fn ensure_mount_with(strict: bool, root: &Path, mount_path: &Path) -> Result<(),
             "严格模式下不允许把根目录作为存储池挂载点",
         ));
     }
+    if mount_path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "挂载路径不允许包含 ..",
+        ));
+    }
     // `Path::starts_with` 按组件比较，`/srv/ovonas-datax` 不会误判为在池根下。
     if mount_path.starts_with(root) {
         return Ok(());

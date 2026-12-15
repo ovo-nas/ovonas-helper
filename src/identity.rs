@@ -32,18 +32,30 @@ pub struct IdentityMap {
 impl IdentityMap {
     /// 从磁盘加载；文件不存在视为空表（但文件操作会 fail-closed）。
     pub fn load(path: PathBuf) -> Result<Self, Problem> {
-        if !path.exists() {
-            return Ok(Self {
-                path: Some(path),
-                entries: RwLock::new(BTreeMap::new()),
-            });
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path: Some(path),
+                    entries: RwLock::new(BTreeMap::new()),
+                });
+            }
+            Err(error) => {
+                return Err(Problem::new(codes::INTERNAL, "读取用户映射文件失败")
+                    .with_detail(error.to_string()));
+            }
+        };
+        if !metadata.file_type().is_file() {
+            return Err(Problem::new(
+                codes::INTERNAL,
+                "用户映射必须是普通文件（拒绝符号链接/目录）",
+            )
+            .with_detail(path.display().to_string()));
         }
-        if nix::unistd::geteuid().is_root() {
-            let metadata = std::fs::metadata(&path).map_err(|error| {
-                Problem::new(codes::INTERNAL, "读取用户映射文件失败").with_detail(error.to_string())
-            })?;
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o077 != 0 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if metadata.mode() & 0o077 != 0 {
                 return Err(Problem::new(
                     codes::INTERNAL,
                     "用户映射文件权限必须为 0600（不能允许 nas 修改）",
@@ -51,9 +63,7 @@ impl IdentityMap {
                 .with_detail(path.display().to_string()));
             }
         }
-        let text = std::fs::read_to_string(&path).map_err(|error| {
-            Problem::new(codes::INTERNAL, "读取用户映射文件失败").with_detail(error.to_string())
-        })?;
+        let text = read_map_file(&path)?;
         let entries: Vec<IdentityEntry> = if text.trim().is_empty() {
             Vec::new()
         } else {
@@ -63,7 +73,12 @@ impl IdentityMap {
             })?
         };
         let mut map = BTreeMap::new();
+        let mut seen_uids = std::collections::BTreeSet::new();
         for entry in entries {
+            validate_shape(&entry)?;
+            if !seen_uids.insert(entry.uid) {
+                return Err(Problem::new(codes::INTERNAL, "用户映射文件包含重复的 UID"));
+            }
             if map.insert(entry.user_id, entry).is_some() {
                 return Err(Problem::new(
                     codes::INTERNAL,
@@ -154,11 +169,10 @@ impl IdentityMap {
         std::fs::create_dir_all(parent).map_err(|error| {
             Problem::new(codes::INTERNAL, "创建用户映射目录失败").with_detail(error.to_string())
         })?;
-        let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
         {
             let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .open(&temp)
                 .map_err(|error| {
@@ -183,6 +197,40 @@ impl IdentityMap {
         })?;
         Ok(())
     }
+}
+
+fn read_map_file(path: &Path) -> Result<String, Problem> {
+    use std::io::Read as _;
+    const O_NOFOLLOW: i32 = 0o400000;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(path).map_err(|error| {
+        Problem::new(codes::INTERNAL, "打开用户映射文件失败").with_detail(error.to_string())
+    })?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|error| {
+        Problem::new(codes::INTERNAL, "读取用户映射文件失败").with_detail(error.to_string())
+    })?;
+    Ok(text)
+}
+
+fn validate_shape(entry: &IdentityEntry) -> Result<(), Problem> {
+    if !(HOST_ID_MIN..=HOST_ID_MAX).contains(&entry.uid)
+        || !(HOST_ID_MIN..=HOST_ID_MAX).contains(&entry.gid)
+        || entry.username.trim().is_empty()
+    {
+        return Err(Problem::new(
+            codes::INTERNAL,
+            "用户映射文件包含非法条目（uid/gid 范围或用户名）",
+        )
+        .with_detail(format!("user_id={}", entry.user_id)));
+    }
+    Ok(())
 }
 
 fn validate_entry(entry: &IdentityEntry) -> Result<(), Problem> {

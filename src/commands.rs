@@ -42,6 +42,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "e2fsck",
     "smbcontrol",
     "smbpasswd",
+    "exportfs",
 ];
 
 /// 不允许出现在参数里的空白/控制字符（argv 原样传递，但仍拒绝明显的异常输入）。
@@ -86,7 +87,8 @@ fn ensure_device(arg: &str) -> Result<(), Problem> {
 
 /// 系统位置：即使绝对路径合法，也不允许作为挂载点。
 const RESERVED_PREFIXES: &[&str] = &[
-    "/proc", "/sys", "/dev", "/boot", "/efi", "/etc", "/usr", "/bin", "/sbin", "/lib", "/run",
+    "/proc", "/sys", "/dev", "/boot", "/efi", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+    "/run", "/home", "/root", "/var", "/opt", "/tmp",
 ];
 
 /// 校验一个挂载点参数（"受控挂载点"）：绝对、规范化、非 `/`、不在系统位置。
@@ -701,7 +703,7 @@ fn run_with_stdin_inner<'a>(
     timeout: Duration,
 ) -> CommandFuture<'a> {
     let spec = spec.clone();
-    let stdin = stdin.to_vec();
+    let stdin = zeroize::Zeroizing::new(stdin.to_vec());
     Box::pin(async move {
         if let Err(problem) = validate_command(&spec) {
             return CommandOutput {
@@ -909,7 +911,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 12);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 13);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),

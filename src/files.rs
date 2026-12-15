@@ -200,26 +200,32 @@ impl CredentialGuard {
         let mut seen = HashSet::new();
         groups.retain(|gid| seen.insert(gid.as_raw()));
 
-        rustix::thread::set_thread_groups(&groups)
-            .map_err(|error| map_io(error.into(), "切换附加组"))?;
-
-        let previous_uid = setfsuid(Uid::from_raw(identity.uid));
-        let previous_gid = setfsgid(Gid::from_raw(identity.gid));
-        verify_fsuid(identity.uid)?;
-        verify_fsgid(identity.gid)?;
-
-        let previous_caps = caps::read(None, caps::CapSet::Effective).ok();
-        caps::set(None, caps::CapSet::Effective, &caps::CapsHashSet::new()).map_err(|error| {
-            Problem::new(codes::INTERNAL, "清空临时 capability 失败").with_detail(error.to_string())
+        // 先把 previous 值全部读出来并建立 guard；之后任何一步失败都由 Drop 恢复，
+        // 避免把切换了一半的 fsuid/groups/caps 留在 Tokio 阻塞线程上。
+        let previous_uid = setfsuid(Uid::from_raw(u32::MAX));
+        let previous_gid = setfsgid(Gid::from_raw(u32::MAX));
+        let previous_caps = caps::read(None, caps::CapSet::Effective).map_err(|error| {
+            Problem::new(codes::INTERNAL, "读取 capability 失败").with_detail(error.to_string())
         })?;
-
-        Ok(Self {
+        let mut guard = Self {
             active: true,
             previous_uid,
             previous_gid,
             previous_groups,
-            previous_caps,
-        })
+            previous_caps: Some(previous_caps),
+        };
+
+        rustix::thread::set_thread_groups(&groups)
+            .map_err(|error| map_io(error.into(), "切换附加组"))?;
+        let _ = setfsuid(Uid::from_raw(identity.uid));
+        let _ = setfsgid(Gid::from_raw(identity.gid));
+        verify_fsuid(identity.uid)?;
+        verify_fsgid(identity.gid)?;
+        caps::set(None, caps::CapSet::Effective, &caps::CapsHashSet::new()).map_err(|error| {
+            Problem::new(codes::INTERNAL, "清空临时 capability 失败").with_detail(error.to_string())
+        })?;
+        guard.active = true;
+        Ok(guard)
     }
 }
 
@@ -230,7 +236,9 @@ impl Drop for CredentialGuard {
         }
         // 先恢复 effective capabilities，才能再次 setfsuid/setgroups。
         if let Some(caps) = self.previous_caps.take() {
-            let _ = caps::set(None, caps::CapSet::Effective, &caps);
+            if let Err(error) = caps::set(None, caps::CapSet::Effective, &caps) {
+                tracing::error!(%error, "恢复 effective capabilities 失败");
+            }
         }
         let _ = setfsuid(self.previous_uid);
         let _ = setfsgid(self.previous_gid);
@@ -288,6 +296,12 @@ fn validate_mount(mount_path: &str) -> Result<(), Problem> {
         ));
     }
     crate::policy::ensure_mount(mount_path)?;
+    if mount_path.split('/').any(|part| part == "..") {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "挂载路径不允许包含 ..",
+        ));
+    }
     if is_system_path(mount_path) {
         return Err(Problem::new(codes::FORBIDDEN, "拒绝对系统路径执行文件操作")
             .with_detail(mount_path.to_owned()));
@@ -566,8 +580,13 @@ pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
 pub fn stat(params: FileStatParams) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
     let components = relative_components(&params.path)?;
-    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
+    let root = open_root(&params.mount_path)?;
+    if components.is_empty() {
+        let stat = stat_at(&root, ".")?;
+        return Ok(FileOperationResult::Entry(entry_from_stat("", &stat, None)));
+    }
+    let (parent, name) = open_parent(&root, &components)?;
     let stat = stat_at(&parent, &name)?;
     let link = link_target(&parent, &name, &stat);
     Ok(FileOperationResult::Entry(entry_from_stat(

@@ -82,14 +82,19 @@ impl AuthThrottle {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        if entries.len() >= MAX_ENTRIES {
+        if !entries.contains_key(user) && entries.len() >= MAX_ENTRIES {
             let now_for_prune = now;
+            // 只保留仍在锁定期的条目；仍有压力时淘汰一个任意条目，保证内存有界。
             entries.retain(|_, entry| {
-                entry.failures > 0
-                    || entry
-                        .locked_until
-                        .is_some_and(|until| until > now_for_prune)
+                entry
+                    .locked_until
+                    .is_some_and(|until| until > now_for_prune)
             });
+            if entries.len() >= MAX_ENTRIES
+                && let Some(evict) = entries.keys().next().cloned()
+            {
+                entries.remove(&evict);
+            }
         }
 
         let entry = entries.entry(user.to_owned()).or_default();

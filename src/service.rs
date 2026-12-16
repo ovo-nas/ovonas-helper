@@ -19,16 +19,18 @@ use ovonas_common::rpc::{
     IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, OperationKind, PingParams,
     Pong, Request, Response, RpcRequest, RpcResult, StorageCreatePoolParams,
     StorageDestroyPoolParams, StorageImportPoolParams, StorageListDevicesParams,
-    StorageMountParams, StorageOperationOutcome, StorageScrubParams, StorageUnmountParams,
-    StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse, VerifyPasswordParams,
-    operation_digest, storage_pool_action_digest, storage_pool_action_plan,
-    storage_pool_destroy_digest, storage_pool_destroy_plan, storage_pool_id_target,
-    storage_pool_target, storage_wipe_digest, storage_wipe_plan, user_identity_digest,
+    StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
+    StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse,
+    VerifyPasswordParams, operation_digest, storage_partition_plan, storage_partition_target,
+    storage_pool_action_digest, storage_pool_action_plan, storage_pool_destroy_digest,
+    storage_pool_destroy_plan, storage_pool_id_target, storage_pool_target, storage_wipe_digest,
+    storage_wipe_plan, user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::host::{HostFs, RealHost};
 use ovonas_storage::pool::{
-    CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, MountPlan, ScrubPlan, UnmountPlan, WipePlan,
+    CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, MountPlan, PartitionPlan, ScrubPlan,
+    UnmountPlan, WipePlan,
 };
 
 use crate::audit::AuditLog;
@@ -147,6 +149,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::StorageScrub(params) => scrub_pool(&state, params, request_id).await,
         RpcRequest::StorageDestroyPool(params) => destroy_pool(&state, params, request_id).await,
         RpcRequest::StorageWipeDevice(params) => wipe_device(&state, params, request_id).await,
+        RpcRequest::StorageDiskPartition(params) => {
+            partition_disk(&state, params, request_id).await
+        }
         RpcRequest::FileList(mut params) => {
             if let Err(response) =
                 resolve_or_deny(&state, &mut params.identity, request_id, "file_list")
@@ -297,6 +302,47 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
 }
 
 /// 写一条 RPC 审计（只读方法也写，便于回答"谁在何时读取了什么"）。
+async fn partition_disk(
+    state: &HelperState,
+    params: StoragePartitionDiskParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let device = storage::parse_device(&params.device)?;
+    let plan = PartitionPlan::new(device.clone()).map_err(storage_problem)?;
+    let stable_path = params.device.as_path();
+    let target = storage_partition_target(&stable_path);
+    let planned = PlannedOperation::new(
+        OperationKind::StorageDiskPartition,
+        target,
+        storage_partition_plan(&stable_path),
+        plan.steps.clone(),
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "device": stable_path,
+    }));
+    debug_assert_eq!(
+        planned.digest,
+        ovonas_common::rpc::storage_partition_digest(&stable_path)
+    );
+
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        storage::ensure_destructive_target(scan, host, &device)?;
+        Ok(SkipRules::default())
+    });
+
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
+}
+
 fn audit_rpc(
     state: &HelperState,
     request_id: ovonas_common::ids::RequestId,
@@ -1640,18 +1686,6 @@ async fn wipe_device(
 ) -> Result<RpcResult, Problem> {
     let device = storage::parse_device(&params.device)?;
     let level = storage::parse_wipe_level(&params.level)?;
-
-    // 完全清零需要 `dd`，不在 Helper 白名单内：宁可明确失败，也不新增
-    // "对任意块设备写零"的能力（见 `commands::ALLOWED_PROGRAMS`）。
-    if level.is_high_risk() {
-        return Err(Problem::new(
-            codes::STORAGE_UNSUPPORTED,
-            "完全清零（full_zero）尚未启用：Helper 白名单不含 dd",
-        )
-        .with_detail(
-            "请使用 level=signatures（wipefs 擦除签名）；完全清零待安全写零实现后再开放",
-        ));
-    }
 
     let stable_id = params.device.as_path();
     let plan = WipePlan::new(vec![device.clone()], level).map_err(storage_problem)?;

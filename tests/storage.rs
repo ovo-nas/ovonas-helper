@@ -16,9 +16,10 @@ use ovonas_common::error::codes;
 use ovonas_common::rpc::{
     OperationKind, Request, RpcRequest, RpcResult, StorageCreatePoolParams,
     StorageDestroyPoolParams, StorageDeviceId, StorageFilesystem, StorageImportPoolParams,
-    StorageListDevicesParams, StorageMountParams, StorageScrubParams, StorageUnmountParams,
-    StorageWipeDeviceParams, TicketUse, operation_digest, storage_pool_action_digest,
-    storage_pool_destroy_digest, storage_pool_target, storage_wipe_digest,
+    StorageListDevicesParams, StorageMountParams, StoragePartitionDiskParams, StorageScrubParams,
+    StorageUnmountParams, StorageWipeDeviceParams, TicketUse, operation_digest,
+    storage_partition_digest, storage_pool_action_digest, storage_pool_destroy_digest,
+    storage_pool_target, storage_wipe_digest,
 };
 use ovonas_helper::audit::AuditLog;
 use ovonas_helper::commands::{CommandOutput, RecordingExecutor};
@@ -388,7 +389,7 @@ async fn list_devices_reads_smart_through_the_whitelisted_probe() {
     let with_smart = list
         .items
         .iter()
-        .filter(|item| item.smart.health == "passed")
+        .filter(|item| item.kind != "partition" && item.smart.health == "passed")
         .count();
     assert_eq!(with_smart, 5, "五块整盘都应读到 SMART");
     assert!(
@@ -694,7 +695,7 @@ async fn wipe_signatures_runs_wipefs_only_and_records_the_target() {
 }
 
 #[tokio::test]
-async fn full_zero_is_refused_without_touching_the_device() {
+async fn full_zero_runs_wipefs_then_internal_zerofill() {
     let harness = harness();
     let stable_id = "/dev/disk/by-id/ata-DATA1".to_owned();
     let digest = storage_wipe_digest(&stable_id, "full-zero");
@@ -704,16 +705,20 @@ async fn full_zero_is_refused_without_touching_the_device() {
         device: id("ata-DATA1"),
         level: "full-zero".to_owned(),
     };
-    let problem = expect_denied(
-        harness
-            .send(Request::new(RpcRequest::StorageWipeDevice(params)))
-            .await,
-    );
-    assert_eq!(problem.code, codes::STORAGE_UNSUPPORTED);
+    let result = harness
+        .send(Request::new(RpcRequest::StorageWipeDevice(params)))
+        .await
+        .expect("full_zero 应被接受");
+    assert!(matches!(
+        result,
+        ovonas_common::rpc::RpcResult::StorageOperation(_)
+    ));
     assert_eq!(
-        harness.executor.call_count(),
-        0,
-        "dd 不在白名单，不能执行任何步骤"
+        harness.commands(),
+        vec![
+            "wipefs -a /dev/disk/by-id/ata-DATA1".to_owned(),
+            "ovonas-zerofill /dev/disk/by-id/ata-DATA1".to_owned(),
+        ]
     );
 }
 
@@ -1141,4 +1146,26 @@ async fn stored_audit_never_contains_ticket_material() {
     assert!(!audit.contains(&token_prefix), "审计不得包含票据明文");
     // 计划与摘要仍然可追溯。
     assert!(audit.contains("storage.mount"));
+}
+
+#[tokio::test]
+async fn partition_disk_runs_sfdisk_with_gpt_script() {
+    let harness = harness();
+    let stable_id = "/dev/disk/by-id/ata-DATA1".to_owned();
+    let digest = storage_partition_digest(&stable_id);
+    let ticket = harness.ticket(OperationKind::StorageDiskPartition, &stable_id, &digest);
+    let result = harness
+        .send(Request::new(RpcRequest::StorageDiskPartition(
+            StoragePartitionDiskParams {
+                ticket,
+                device: id("ata-DATA1"),
+            },
+        )))
+        .await
+        .expect("分区任务应被接受");
+    assert!(matches!(result, RpcResult::StorageOperation(_)));
+    assert_eq!(
+        harness.commands(),
+        vec!["sfdisk --wipe always --wipe-partitions always /dev/disk/by-id/ata-DATA1".to_owned()]
+    );
 }

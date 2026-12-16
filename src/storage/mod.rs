@@ -35,7 +35,7 @@ use crate::commands::{CommandExecutor, CommandOutput, validate_commands};
 /// 默认命令超时（绝大多数 mkfs / mount / scrub 都远小于它）。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// 清空类命令的超时；`wipefs` 在数 TB 设备上也可能很慢。
-pub const WIPE_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const WIPE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// SMART / blkid 这类只读探测的超时。
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -129,10 +129,10 @@ impl StorageScan {
         let resolved = resolve_kernel_name(host, target);
         self.devices.iter().find(|device| {
             device.stable_id.as_ref() == Some(target)
-                || device
-                    .partitions
-                    .iter()
-                    .any(|partition| partition.stable_id().as_ref() == Some(target))
+                || device.partitions.iter().any(|partition| {
+                    partition.stable_id().as_ref() == Some(target)
+                        || resolved.as_deref() == Some(partition.name.as_str())
+                })
                 || resolved.as_deref() == Some(device.name.as_str())
         })
     }
@@ -214,6 +214,34 @@ pub fn ensure_destructive_target<'a>(
             Problem::new(codes::STORAGE_DEVICE_PROTECTED, "设备被系统盘保护策略锁定")
                 .with_detail(format!("{device_path}（{path}）：{}", report.summary())),
         );
+    }
+    let resolved = resolve_kernel_name(host, target);
+    let partition_target = device.partitions.iter().find(|part| {
+        part.stable_id().as_ref() == Some(target) || resolved.as_deref() == Some(part.name.as_str())
+    });
+    if let Some(part) = partition_target {
+        if part.read_only {
+            return Err(
+                Problem::new(codes::STORAGE_DEVICE_PROTECTED, "分区当前是只读的")
+                    .with_detail(part.name.clone()),
+            );
+        }
+        if let Some(mount) = scan.mounts.iter().find(|entry| {
+            safety::normalize_device_name(host, &entry.source).is_some_and(|name| name == part.name)
+        }) {
+            return Err(
+                Problem::new(codes::STORAGE_DEVICE_BUSY, "分区正在被挂载，请先卸载")
+                    .with_detail(format!("{} 挂载于 {}", part.name, mount.mount_point)),
+            );
+        }
+        if !part.holders.is_empty() {
+            return Err(Problem::new(
+                codes::STORAGE_DEVICE_BUSY,
+                "分区被 LVM / LUKS / DM 占用，请先在 ovoNAS 之外处理",
+            )
+            .with_detail(format!("{} holders={:?}", part.name, part.holders)));
+        }
+        return Ok(device);
     }
     if device.kind != DeviceKind::Disk {
         return Err(
@@ -473,7 +501,14 @@ pub async fn execute_plan(
             continue;
         }
 
-        let output = executor.run(step, operation.timeout).await;
+        let output = match &step.stdin {
+            Some(input) => {
+                executor
+                    .run_with_stdin(step, input.as_bytes(), operation.timeout)
+                    .await
+            }
+            None => executor.run(step, operation.timeout).await,
+        };
         let summary = output.summary();
         let outcome = if output.success {
             AuditOutcome::Success
@@ -688,21 +723,74 @@ pub async fn list_devices(
     }
 
     let by_uuid = uuid_by_kernel_name(as_dyn_host(host));
-    let items = scan
-        .devices
-        .iter()
-        .enumerate()
-        .map(|(index, device)| {
-            device_info(
+    let mut items = Vec::new();
+    for (index, device) in scan.devices.iter().enumerate() {
+        let info = device_info(
+            as_dyn_host(host),
+            &scan,
+            &by_uuid,
+            device,
+            smart.get(index).cloned().flatten().unwrap_or_else(no_smart),
+        );
+        items.push(info.clone());
+        for partition in &device.partitions {
+            let Some(stable) = partition.stable_id() else {
+                continue;
+            };
+            items.push(partition_info(
                 as_dyn_host(host),
                 &scan,
                 &by_uuid,
                 device,
-                smart.get(index).cloned().flatten().unwrap_or_else(no_smart),
-            )
-        })
-        .collect();
+                partition,
+                &stable,
+                &info,
+            ));
+        }
+    }
     Ok(StorageDeviceList { items })
+}
+
+fn partition_info(
+    host: &dyn HostFs,
+    scan: &StorageScan,
+    by_uuid: &std::collections::BTreeMap<String, String>,
+    parent: &BlockDevice,
+    partition: &ovonas_storage::device::Partition,
+    stable: &StableDeviceId,
+    parent_info: &StorageDeviceInfo,
+) -> StorageDeviceInfo {
+    let mount = scan.mounts.iter().find(|entry| {
+        safety::normalize_device_name(host, &entry.source)
+            .is_some_and(|name| name == partition.name)
+    });
+    let in_use_by = mount
+        .map(|entry| entry.mount_point.clone())
+        .or_else(|| (!partition.holders.is_empty()).then(|| partition.holders.join(",")));
+    StorageDeviceInfo {
+        id: stable.as_path(),
+        path: partition.dev_path.to_string_lossy().into_owned(),
+        name: partition.name.clone(),
+        model: parent.model.clone(),
+        serial: parent.serial.clone(),
+        vendor: parent.vendor.clone(),
+        size_bytes: partition.size_bytes,
+        kind: "partition".to_owned(),
+        transport: partition.transport_label().to_owned(),
+        stable_id: Some(stable.as_path()),
+        stable_id_kind: Some(stable.kind().as_str().to_owned()),
+        filesystem_uuid: by_uuid
+            .get(&partition.name)
+            .cloned()
+            .or_else(|| partition.uuid.clone()),
+        smart: parent_info.smart.clone(),
+        system_disk: false,
+        locked: parent_info.locked,
+        lock_reason: parent_info.lock_reason.clone(),
+        mounted: mount.is_some(),
+        filesystem: mount.map(|entry| entry.fs_type.clone()),
+        in_use_by,
+    }
 }
 
 /// 设备类型的线上字符串。`DeviceKind` 自己只提供 `usable_for_pool`，展示名放这里。

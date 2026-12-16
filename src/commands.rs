@@ -47,6 +47,9 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "smbpasswd",
     "exportfs",
     "docker",
+    "sfdisk",
+    // 内部伪命令：由 Rust 直接对块设备写零（不调用外部 dd）。
+    "ovonas-zerofill",
 ];
 
 /// 不允许出现在参数里的空白/控制字符（argv 原样传递，但仍拒绝明显的异常输入）。
@@ -161,6 +164,8 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
         "docker" => validate_docker(&spec.args),
+        "sfdisk" => validate_sfdisk(spec),
+        "ovonas-zerofill" => validate_zerofill(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
         other => Err(rejected(format!("程序 {other} 不在白名单内"))),
     }
@@ -673,6 +678,35 @@ fn run_real<'a>(spec: &'a CommandSpec, timeout: Duration, limit: usize) -> Comma
             };
         }
         let started = Instant::now();
+        if spec.program == "ovonas-zerofill" {
+            let device = spec.args.first().cloned().unwrap_or_default();
+            return match tokio::time::timeout(timeout, zero_block_device(&device)).await {
+                Ok(Ok(bytes)) => CommandOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: format!("zeroed {bytes} bytes"),
+                    stderr: String::new(),
+                    duration: started.elapsed(),
+                    timed_out: false,
+                },
+                Ok(Err(error)) => CommandOutput {
+                    exit_code: Some(1),
+                    success: false,
+                    stdout: String::new(),
+                    stderr: format!("块设备写零失败：{error}"),
+                    duration: started.elapsed(),
+                    timed_out: false,
+                },
+                Err(_) => CommandOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: format!("块设备写零超时（{} 秒）", timeout.as_secs()),
+                    duration: started.elapsed(),
+                    timed_out: true,
+                },
+            };
+        }
         let mut command = tokio::process::Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -793,6 +827,57 @@ fn run_with_stdin_inner<'a>(
     })
 }
 
+/// 直接向块设备写零；路径必须解析为 `/dev/` 下的块设备。
+async fn zero_block_device(stable_path: &str) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let resolved = tokio::fs::canonicalize(stable_path).await?;
+    if !resolved.starts_with("/dev/") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "设备路径不在 /dev 下",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(0o400000); // O_NOFOLLOW（已 canonicalize）
+    }
+    let mut file = options.open(&resolved)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_block_device() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标不是块设备",
+        ));
+    }
+    let size =
+        nix::unistd::lseek(&file, 0, nix::unistd::Whence::SeekEnd).map_err(std::io::Error::from)?;
+    if size <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "无法确定块设备大小",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let zeros = vec![0u8; 1024 * 1024];
+    let mut remaining = size as u64;
+    loop {
+        let len = remaining.min(zeros.len() as u64) as usize;
+        tokio::io::AsyncWriteExt::write_all(&mut file, &zeros[..len]).await?;
+        remaining -= len as u64;
+        if remaining == 0 {
+            break;
+        }
+    }
+    file.sync_all().await?;
+    Ok(size as u64)
+}
+
 /// 截断输出：保留尾部（通常包含真正的错误原因），并按字符边界切分。
 fn truncate_output(bytes: &[u8]) -> String {
     truncate_output_limit(bytes, MAX_OUTPUT_BYTES)
@@ -902,6 +987,34 @@ fn validate_docker(args: &[String]) -> Result<(), Problem> {
     }
 }
 
+fn validate_sfdisk(spec: &CommandSpec) -> Result<(), Problem> {
+    let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+    if args.len() != 5
+        || args[0] != "--wipe"
+        || args[1] != "always"
+        || args[2] != "--wipe-partitions"
+        || args[3] != "always"
+    {
+        return Err(rejected(
+            "sfdisk 只允许 `--wipe always --wipe-partitions always <稳定设备>`",
+        ));
+    }
+    ensure_device(args[4])?;
+    if spec.stdin.as_deref() != Some("label: gpt\n, , L\n") {
+        return Err(rejected("sfdisk 只允许创建 GPT 单数据分区脚本"));
+    }
+    Ok(())
+}
+
+fn validate_zerofill(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.len() != 1 {
+        return Err(rejected("ovonas-zerofill 只接受一个稳定设备路径"));
+    }
+    ensure_device(args[0])?;
+    Ok(())
+}
+
 fn validate_smbpasswd(args: &[String]) -> Result<(), Problem> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args.len() != 3 || args[0] != "-a" || args[1] != "-s" {
@@ -952,7 +1065,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 14);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 16);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),

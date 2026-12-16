@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use ovonas_common::error::codes;
 use ovonas_common::rpc::{
-    ConsumeTicketParams, OperationKind, PingParams, Request, RpcRequest, RpcResult,
-    VerifyPasswordParams,
+    ConsumeTicketParams, IdentityEntry, IdentityPutParams, OperationKind, PingParams, Request,
+    RpcRequest, RpcResult, TicketUse, VerifyPasswordParams, user_identity_digest,
 };
 use ovonas_common::secret::SecretString;
 use ovonas_helper::audit::AuditLog;
@@ -274,4 +274,80 @@ async fn dependencies_rpc_reports_without_executing_installers() {
 
     let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
     assert!(audit.contains("rpc.check_dependencies"));
+}
+
+#[tokio::test]
+async fn identity_put_requires_ticket_bound_to_uid_gid() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let uid = nix::unistd::geteuid().as_raw();
+    let entry = IdentityEntry {
+        user_id: 7,
+        uid,
+        gid: uid,
+        username: "tester".to_owned(),
+    };
+
+    // 无票据：拒绝变更。
+    let without = dispatch(
+        state.clone(),
+        Request::new(RpcRequest::IdentityPut(IdentityPutParams {
+            entry: entry.clone(),
+            ticket: None,
+        })),
+    )
+    .await;
+    match without.result {
+        RpcResult::Denied(problem) => assert_eq!(problem.code, codes::REAUTH_REQUIRED),
+        other => panic!("期望要求重新认证，实际 {other:?}"),
+    }
+
+    // 正确票据：target/digest 由 Helper 根据 entry 重算校验。
+    let digest = user_identity_digest(OperationKind::UserCreate, "tester", uid, uid);
+    let grant = state
+        .tickets
+        .issue(OperationKind::UserCreate, "tester", digest.clone());
+    let accepted = dispatch(
+        state.clone(),
+        Request::new(RpcRequest::IdentityPut(IdentityPutParams {
+            entry: entry.clone(),
+            ticket: Some(TicketUse {
+                token: grant.token.clone(),
+                op: OperationKind::UserCreate,
+                target: "tester".to_owned(),
+                operation_digest: digest.clone(),
+            }),
+        })),
+    )
+    .await;
+    match accepted.result {
+        RpcResult::Identity(ovonas_common::rpc::IdentityOperationResult::Entry(saved)) => {
+            assert_eq!(saved.uid, uid);
+        }
+        other => panic!("期望映射成功，实际 {other:?}"),
+    }
+
+    // 篡改 uid 后复用旧摘要/票据：必须拒绝。
+    let other_uid = uid.saturating_sub(1).max(1000);
+    if other_uid != uid {
+        let forged = dispatch(
+            state,
+            Request::new(RpcRequest::IdentityPut(IdentityPutParams {
+                entry: IdentityEntry {
+                    user_id: 8,
+                    uid: other_uid,
+                    gid: other_uid,
+                    username: "tester".to_owned(),
+                },
+                ticket: Some(TicketUse {
+                    token: grant.token,
+                    op: OperationKind::UserCreate,
+                    target: "tester".to_owned(),
+                    operation_digest: digest,
+                }),
+            })),
+        )
+        .await;
+        assert!(matches!(forged.result, RpcResult::Denied(_)));
+    }
 }

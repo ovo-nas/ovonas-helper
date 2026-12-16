@@ -23,7 +23,7 @@ use ovonas_common::rpc::{
     StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse, VerifyPasswordParams,
     operation_digest, storage_pool_action_digest, storage_pool_action_plan,
     storage_pool_destroy_digest, storage_pool_destroy_plan, storage_pool_id_target,
-    storage_pool_target, storage_wipe_digest, storage_wipe_plan,
+    storage_pool_target, storage_wipe_digest, storage_wipe_plan, user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::host::{HostFs, RealHost};
@@ -584,8 +584,84 @@ fn identity_put(
         "gid": entry.gid,
         "username": entry.username,
     });
+
+    // 同样的映射重复同步（启动对账/用户更新未改 UID/GID）是幂等的，不需要票据。
+    let unchanged = state
+        .identity
+        .existing(entry.user_id)
+        .is_some_and(|existing| existing == entry);
+
+    if !unchanged {
+        if let Some(ticket) = params.ticket {
+            if !matches!(
+                ticket.op,
+                OperationKind::UserCreate | OperationKind::UserUpdate
+            ) {
+                let problem = Problem::new(
+                    codes::RPC_TARGET_MISMATCH,
+                    "身份映射票据的操作类型必须是 user.create 或 user.update",
+                );
+                audit_rpc(
+                    state,
+                    request_id,
+                    "identity_put",
+                    AuditOutcome::Denied,
+                    Some(serde_json::json!({
+                        "code": problem.code,
+                        "user_id": entry.user_id,
+                    })),
+                );
+                return Err(problem);
+            }
+            // 由 Helper 根据 entry 重新计算摘要，防止 Core 拿其他操作的票据
+            // 或篡改 uid/gid 后复用摘要。
+            let digest = user_identity_digest(ticket.op, &entry.username, entry.uid, entry.gid);
+            if let Err(error) = state.tickets.verify_and_consume(
+                &ticket.token,
+                ticket.op,
+                &entry.username,
+                &digest,
+                Utc::now(),
+            ) {
+                let problem = Problem::from(error);
+                audit_rpc(
+                    state,
+                    request_id,
+                    "identity_put",
+                    AuditOutcome::Denied,
+                    Some(serde_json::json!({
+                        "code": problem.code,
+                        "user_id": entry.user_id,
+                    })),
+                );
+                return Err(problem);
+            }
+        } else if state.identity.bootstrap_allowed() && state.identity.list().is_empty() {
+            // 首次管理员引导：映射文件尚未创建时允许首条映射；写入后立即关闭。
+            tracing::info!("首次身份映射引导：允许无票据写入首条映射");
+        } else {
+            let problem = Problem::new(codes::REAUTH_REQUIRED, "身份映射变更需要重新认证票据")
+                .with_detail(format!(
+                    "user_id={} uid={} gid={}",
+                    entry.user_id, entry.uid, entry.gid
+                ));
+            audit_rpc(
+                state,
+                request_id,
+                "identity_put",
+                AuditOutcome::Denied,
+                Some(serde_json::json!({
+                    "code": problem.code,
+                    "user_id": entry.user_id,
+                })),
+            );
+            return Err(problem);
+        }
+    }
+
     match state.identity.put(entry) {
         Ok(entry) => {
+            state.identity.finish_bootstrap();
             audit_rpc(
                 state,
                 request_id,

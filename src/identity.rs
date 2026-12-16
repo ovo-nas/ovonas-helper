@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use nix::unistd::User;
@@ -27,6 +28,9 @@ const HOST_ID_MAX: u32 = 60_000;
 pub struct IdentityMap {
     path: Option<PathBuf>,
     entries: RwLock<BTreeMap<i64, IdentityEntry>>,
+    /// 映射文件不存在（全新安装）时允许首个映射无票据落盘，用于首次管理员引导；
+    /// 首个映射写入后立即关闭该例外。
+    bootstrap: AtomicBool,
 }
 
 impl IdentityMap {
@@ -38,6 +42,7 @@ impl IdentityMap {
                 return Ok(Self {
                     path: Some(path),
                     entries: RwLock::new(BTreeMap::new()),
+                    bootstrap: AtomicBool::new(true),
                 });
             }
             Err(error) => {
@@ -89,6 +94,7 @@ impl IdentityMap {
         Ok(Self {
             path: Some(path),
             entries: RwLock::new(map),
+            bootstrap: AtomicBool::new(false),
         })
     }
 
@@ -98,6 +104,7 @@ impl IdentityMap {
         Self {
             path: None,
             entries: RwLock::new(BTreeMap::new()),
+            bootstrap: AtomicBool::new(false),
         }
     }
 
@@ -128,6 +135,23 @@ impl IdentityMap {
     #[must_use]
     pub fn list(&self) -> Vec<IdentityEntry> {
         self.read().values().cloned().collect()
+    }
+
+    /// 查询已有映射（不存在返回 `None`）。
+    #[must_use]
+    pub fn existing(&self, user_id: i64) -> Option<IdentityEntry> {
+        self.read().get(&user_id).cloned()
+    }
+
+    /// 是否处于首次映射引导阶段（仅映射文件从未创建时为 true）。
+    #[must_use]
+    pub fn bootstrap_allowed(&self) -> bool {
+        self.bootstrap.load(Ordering::SeqCst)
+    }
+
+    /// 关闭首次映射引导例外。
+    pub fn finish_bootstrap(&self) {
+        self.bootstrap.store(false, Ordering::SeqCst);
     }
 
     /// 新增/更新一条映射。
@@ -305,6 +329,20 @@ mod tests {
         let map = IdentityMap::in_memory();
         let error = map.put(entry(1, 0)).expect_err("root");
         assert_eq!(error.code, codes::VALIDATION);
+    }
+
+    #[test]
+    fn bootstrap_only_allowed_when_file_did_not_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("identity.map");
+        let map = IdentityMap::load(path.clone()).expect("load");
+        assert!(map.bootstrap_allowed());
+        map.finish_bootstrap();
+        assert!(!map.bootstrap_allowed());
+        // 落盘后文件存在，重新加载不再允许首次引导例外。
+        map.put(entry(1, current_uid())).expect("put");
+        let reloaded = IdentityMap::load(path).expect("reload");
+        assert!(!reloaded.bootstrap_allowed());
     }
 
     #[test]

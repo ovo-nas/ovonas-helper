@@ -28,13 +28,13 @@ use nix::unistd::{
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
-    FileListResult, FileMkdirParams, FileOperationResult, FilePurgeParams, FileReadChunkParams,
-    FileReadChunkResult, FileReadCloseParams, FileReadOpenParams, FileReadOpenResult,
-    FileRenameParams, FileRenameResult, FileStatParams, FileTrashEmptyParams, FileTrashListParams,
-    FileTrashListResult, FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams,
-    FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult, FileWriteCloseParams,
-    FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk, encode_file_chunk,
-    file_delete_digest, file_target,
+    FileListResult, FileMkdirParams, FileOperationResult, FilePurgeBatchParams, FilePurgeParams,
+    FileReadChunkParams, FileReadChunkResult, FileReadCloseParams, FileReadOpenParams,
+    FileReadOpenResult, FileRenameParams, FileRenameResult, FileStatParams, FileTrashEmptyParams,
+    FileTrashListParams, FileTrashListResult, FileTrashParams, FileTrashPurgeParams,
+    FileTrashRestoreParams, FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult,
+    FileWriteCloseParams, FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk,
+    encode_file_chunk, file_delete_digest, file_target,
 };
 use ovonas_storage::host::RealHost;
 use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
@@ -1260,6 +1260,23 @@ pub fn purge_path(params: FilePurgeParams) -> Result<FileOperationResult, Proble
     let (parent, name) = open_parent(&root, &components)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
     remove_tree_at(&parent, &name, 0)?;
+    Ok(FileOperationResult::Purged)
+}
+
+/// 批量永久删除多个文件/目录（可跨存储池），每项路径各自校验，不跟随符号链接。
+pub fn purge_batch(params: FilePurgeBatchParams) -> Result<FileOperationResult, Problem> {
+    if params.items.is_empty() {
+        return Err(Problem::new(codes::VALIDATION, "批量永久删除列表不能为空"));
+    }
+    for item in params.items {
+        purge_path(FilePurgeParams {
+            ticket: params.ticket.clone(),
+            pool_id: item.pool_id,
+            mount_path: item.mount_path,
+            path: item.path,
+            identity: params.identity.clone(),
+        })?;
+    }
     Ok(FileOperationResult::Purged)
 }
 

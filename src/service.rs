@@ -339,6 +339,44 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
                 Err(problem) => Err(problem),
             }
         }
+        RpcRequest::FilePurgeBatch(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_purge_batch")
+            {
+                return *response;
+            }
+            let pairs: Vec<(String, String)> = params
+                .items
+                .iter()
+                .map(|item| (item.pool_id.clone(), item.path.clone()))
+                .collect();
+            let target = ovonas_common::rpc::file_purge_batch_target();
+            let digest = ovonas_common::rpc::file_purge_batch_digest(&pairs);
+            let detail = serde_json::json!({
+                "items": params.items.len(),
+            });
+            match verify_file_purge_ticket(
+                &state,
+                request_id,
+                "file_purge_batch",
+                &params.ticket,
+                &target,
+                &digest,
+                &detail,
+            ) {
+                Ok(()) => {
+                    run_file(
+                        &state,
+                        request_id,
+                        "file_purge_batch",
+                        Some(detail),
+                        move || files::purge_batch(params),
+                    )
+                    .await
+                }
+                Err(problem) => Err(problem),
+            }
+        }
         RpcRequest::FileWriteOpen(mut params) => {
             if let Err(response) =
                 resolve_or_deny(&state, &mut params.identity, request_id, "file_write_open")

@@ -282,6 +282,8 @@ fn create_params(
         mount_path: mount.to_owned(),
         data_profile: Some("raid1".to_owned()),
         metadata_profile: Some("raid1".to_owned()),
+        root_uid: None,
+        root_gid: None,
     }
 }
 
@@ -587,6 +589,8 @@ async fn mounted_device_is_busy_for_create_and_wipe() {
         mount_path: "/mnt/new".to_owned(),
         data_profile: None,
         metadata_profile: None,
+        root_uid: None,
+        root_gid: None,
     };
     let problem = expect_denied(
         harness
@@ -750,6 +754,8 @@ async fn failing_step_stops_the_sequence_and_audits_partial_progress() {
         mount_path: "/mnt/tank".to_owned(),
         data_profile: None,
         metadata_profile: None,
+        root_uid: None,
+        root_gid: None,
     };
     let problem = expect_denied(
         harness
@@ -819,6 +825,8 @@ async fn import_accepts_the_import_ticket_and_the_cli_create_compatibility_ticke
         mount_path: "/mnt/old".to_owned(),
         data_profile: None,
         metadata_profile: None,
+        root_uid: None,
+        root_gid: None,
     };
     let result = harness
         .send(Request::new(RpcRequest::StorageImportPool(params)))
@@ -861,6 +869,8 @@ async fn import_accepts_the_import_ticket_and_the_cli_create_compatibility_ticke
         mount_path: "/mnt/old".to_owned(),
         data_profile: None,
         metadata_profile: None,
+        root_uid: None,
+        root_gid: None,
     };
     assert!(
         harness
@@ -892,6 +902,8 @@ async fn import_rejects_a_filesystem_uuid_that_is_not_on_the_selected_device() {
         mount_path: "/mnt/old".to_owned(),
         data_profile: None,
         metadata_profile: None,
+        root_uid: None,
+        root_gid: None,
     };
     let problem = expect_denied(
         harness
@@ -1110,6 +1122,8 @@ async fn plan_json_sent_by_core_must_match_the_rebuilt_plan() {
         mount_path: "/mnt/other".to_owned(),
         data_profile: None,
         metadata_profile: None,
+        root_uid: None,
+        root_gid: None,
     };
     let problem = expect_denied(
         harness

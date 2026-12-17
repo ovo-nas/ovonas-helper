@@ -41,8 +41,7 @@ use crate::nfs::{self, NfsSettings};
 use crate::smb::{self, SmbSettings};
 use crate::storage::{
     self, DEFAULT_TIMEOUT, PlannedOperation, SkipRules, WIPE_TIMEOUT, ensure_device_unlocked,
-    ensure_fs_uuid_present, ensure_mount_point_free, ensure_mount_point_present,
-    ensure_mounted_fs_matches,
+    ensure_fs_uuid_present, ensure_mount_point_present, ensure_mounted_fs_matches,
 };
 use crate::throttle::{AuthThrottle, ThrottleDecision};
 
@@ -1324,6 +1323,48 @@ async fn run_high_risk(
     }))
 }
 
+fn prepare_mount_point(
+    mount_path: &str,
+    scan: &storage::StorageScan,
+    host: &dyn ovonas_storage::host::HostFs,
+) -> Result<(), Problem> {
+    crate::commands::ensure_safe_mount_point(mount_path)?;
+    storage::ensure_mount_point_free(scan, mount_path)?;
+    // 测试进程通常不是 root，跳过真实目录创建；生产 Helper 以 root 运行。
+    if nix::unistd::geteuid().is_root()
+        && let Err(error) = std::fs::create_dir_all(mount_path)
+    {
+        return Err(Problem::new(codes::INTERNAL, "创建挂载点目录失败")
+            .with_detail(format!("{mount_path}: {error}")));
+    }
+    let _ = host;
+    Ok(())
+}
+
+fn apply_pool_root_owner(mount_path: &str, root_uid: Option<u32>, root_gid: Option<u32>) {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let Some(uid) = root_uid else { return };
+    let Some(gid) = root_gid else { return };
+    if !(1000..=60000).contains(&uid) || !(1000..=60000).contains(&gid) {
+        return;
+    }
+    if let Err(error) = nix::unistd::chown(
+        std::path::Path::new(mount_path),
+        Some(nix::unistd::Uid::from_raw(uid)),
+        Some(nix::unistd::Gid::from_raw(gid)),
+    ) {
+        tracing::warn!(mount_path, uid, gid, %error, "设置池根目录属主失败");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Err(error) = std::fs::set_permissions(mount_path, std::fs::Permissions::from_mode(0o750))
+    {
+        tracing::warn!(mount_path, %error, "设置池根目录权限失败");
+    }
+}
+
 async fn create_pool(
     state: &HelperState,
     params: StorageCreatePoolParams,
@@ -1361,16 +1402,19 @@ async fn create_pool(
 
     let mount_path = params.mount_path.clone();
     let members = plan.devices.clone();
+    let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
-        ensure_mount_point_free(scan, &mount_path)?;
+        prepare_mount_point(&verify_mount, scan, host)?;
         for device in &members {
             storage::ensure_destructive_target(scan, host, device)?;
         }
         Ok(SkipRules::default())
     });
     let probe = plan.devices.first().map(|device| device.as_path());
+    let owner_uid = params.root_uid;
+    let owner_gid = params.root_gid;
 
-    run_high_risk(
+    let result = run_high_risk(
         state,
         request_id,
         &params.ticket,
@@ -1379,7 +1423,9 @@ async fn create_pool(
         verify,
         probe,
     )
-    .await
+    .await?;
+    apply_pool_root_owner(&mount_path, owner_uid, owner_gid);
+    Ok(result)
 }
 
 async fn import_pool(
@@ -1443,8 +1489,9 @@ async fn import_pool(
     let mount_path = params.mount_path.clone();
     let members = plan.devices.clone();
     let fs_uuid = plan.fs_uuid.clone();
+    let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
-        ensure_mount_point_free(scan, &mount_path)?;
+        prepare_mount_point(&verify_mount, scan, host)?;
         // 独立确认"已有文件系统 UUID"确实在所选设备上：Core 不能在授权后换一个 UUID。
         ensure_fs_uuid_present(scan, host, &members, &fs_uuid)?;
         for device in &members {
@@ -1453,8 +1500,10 @@ async fn import_pool(
         Ok(SkipRules::default())
     });
     let probe = plan.devices.first().map(|device| device.as_path());
+    let owner_uid = params.root_uid;
+    let owner_gid = params.root_gid;
 
-    run_high_risk(
+    let result = run_high_risk(
         state,
         request_id,
         &params.ticket,
@@ -1463,7 +1512,9 @@ async fn import_pool(
         verify,
         probe,
     )
-    .await
+    .await?;
+    apply_pool_root_owner(&mount_path, owner_uid, owner_gid);
+    Ok(result)
 }
 
 async fn mount_pool(
@@ -1499,8 +1550,9 @@ async fn mount_pool(
 
     let mount_path = params.mount_path.clone();
     let fs_uuid = plan.fs_uuid.clone();
+    let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
-        ensure_mount_point_free(scan, &mount_path)?;
+        prepare_mount_point(&verify_mount, scan, host)?;
         ensure_fs_uuid_present(scan, host, &devices, &fs_uuid)?;
         for device in &devices {
             ensure_device_unlocked(scan, host, device)?;

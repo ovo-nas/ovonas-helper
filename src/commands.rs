@@ -144,6 +144,11 @@ fn is_flag(arg: &str) -> bool {
     arg.starts_with('-')
 }
 
+/// 供存储流程在创建挂载点目录前复用同一套安全规则。
+pub(crate) fn ensure_safe_mount_point(arg: &str) -> Result<(), Problem> {
+    ensure_mount_point(arg)
+}
+
 /// 校验整条命令（程序 + 全部参数）。任何一项不合规都在执行前拒绝。
 pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
     let program = spec.program.as_str();

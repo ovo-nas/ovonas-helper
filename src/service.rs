@@ -377,6 +377,28 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
                 Err(problem) => Err(problem),
             }
         }
+        RpcRequest::FileMoveCleanup(mut params) => {
+            if let Err(response) = resolve_or_deny(
+                &state,
+                &mut params.identity,
+                request_id,
+                "file_move_cleanup",
+            ) {
+                return *response;
+            }
+            let detail = serde_json::json!({
+                "pool": params.pool_id,
+                "path": params.path,
+            });
+            run_file(
+                &state,
+                request_id,
+                "file_move_cleanup",
+                Some(detail),
+                move || files::move_cleanup(params),
+            )
+            .await
+        }
         RpcRequest::FileWriteOpen(mut params) => {
             if let Err(response) =
                 resolve_or_deny(&state, &mut params.identity, request_id, "file_write_open")

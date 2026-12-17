@@ -28,13 +28,14 @@ use nix::unistd::{
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
-    FileListResult, FileMkdirParams, FileOperationResult, FilePurgeBatchParams, FilePurgeParams,
-    FileReadChunkParams, FileReadChunkResult, FileReadCloseParams, FileReadOpenParams,
-    FileReadOpenResult, FileRenameParams, FileRenameResult, FileStatParams, FileTrashEmptyParams,
-    FileTrashListParams, FileTrashListResult, FileTrashParams, FileTrashPurgeParams,
-    FileTrashRestoreParams, FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult,
-    FileWriteCloseParams, FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk,
-    encode_file_chunk, file_delete_digest, file_target,
+    FileListResult, FileMkdirParams, FileMoveCleanupParams, FileOperationResult,
+    FilePurgeBatchParams, FilePurgeParams, FileReadChunkParams, FileReadChunkResult,
+    FileReadCloseParams, FileReadOpenParams, FileReadOpenResult, FileRenameParams,
+    FileRenameResult, FileStatParams, FileTrashEmptyParams, FileTrashListParams,
+    FileTrashListResult, FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams,
+    FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult, FileWriteCloseParams,
+    FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk, encode_file_chunk,
+    file_delete_digest, file_target,
 };
 use ovonas_storage::host::RealHost;
 use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
@@ -1247,19 +1248,30 @@ pub fn trash_empty(params: FileTrashEmptyParams) -> Result<FileOperationResult, 
     Ok(FileOperationResult::TrashEmptied { count })
 }
 
-/// 直接永久删除文件或目录（Shift+Delete），不进入回收站。
-pub fn purge_path(params: FilePurgeParams) -> Result<FileOperationResult, Problem> {
-    validate_mount(&params.mount_path)?;
-    let components = relative_components(&params.path)?;
+fn remove_live_path(mount_path: &str, identity: &FileIdentity, path: &str) -> Result<(), Problem> {
+    validate_mount(mount_path)?;
+    let components = relative_components(path)?;
     if components.is_empty() {
         return Err(Problem::new(codes::FILE_PATH_INVALID, "不能永久删除池根"));
     }
     let _op = op_guard();
-    ensure_no_leases(&params.mount_path, &params.path)?;
-    let root = open_root(&params.mount_path)?;
+    ensure_no_leases(mount_path, path)?;
+    let root = open_root(mount_path)?;
     let (parent, name) = open_parent(&root, &components)?;
-    let _guard = CredentialGuard::enter(&params.identity)?;
+    let _guard = CredentialGuard::enter(identity)?;
     remove_tree_at(&parent, &name, 0)?;
+    Ok(())
+}
+
+/// 直接永久删除文件或目录（Shift+Delete），不进入回收站。
+pub fn purge_path(params: FilePurgeParams) -> Result<FileOperationResult, Problem> {
+    remove_live_path(&params.mount_path, &params.identity, &params.path)?;
+    Ok(FileOperationResult::Purged)
+}
+
+/// 后台移动任务成功复制后的源清理：直接移除，不进入回收站。
+pub fn move_cleanup(params: FileMoveCleanupParams) -> Result<FileOperationResult, Problem> {
+    remove_live_path(&params.mount_path, &params.identity, &params.path)?;
     Ok(FileOperationResult::Purged)
 }
 

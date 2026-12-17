@@ -17,14 +17,15 @@ use ovonas_common::rpc::{
     CheckDependenciesParams, ConsumeTicketParams, FileIdentity, GetNetworkInfoParams,
     GetServiceStatusParams, GetSystemInfoParams, GetSystemMetricsParams, IdentityListParams,
     IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, OperationKind, PingParams,
-    Pong, Request, Response, RpcRequest, RpcResult, StorageCreatePoolParams,
-    StorageDestroyPoolParams, StorageImportPoolParams, StorageListDevicesParams,
-    StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
-    StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse,
-    VerifyPasswordParams, operation_digest, storage_partition_plan, storage_partition_target,
-    storage_pool_action_digest, storage_pool_action_plan, storage_pool_destroy_digest,
-    storage_pool_destroy_plan, storage_pool_id_target, storage_pool_target, storage_wipe_digest,
-    storage_wipe_plan, user_identity_digest,
+    Pong, Request, Response, RpcRequest, RpcResult, StorageAutoUnmountParams,
+    StorageCreatePoolParams, StorageDestroyPoolParams, StorageImportPoolParams,
+    StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
+    StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams,
+    TicketAccepted, TicketGrant, TicketUse, VerifyPasswordParams, operation_digest,
+    storage_partition_plan, storage_partition_target, storage_pool_action_digest,
+    storage_pool_action_plan, storage_pool_destroy_digest, storage_pool_destroy_plan,
+    storage_pool_id_target, storage_pool_target, storage_wipe_digest, storage_wipe_plan,
+    user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::host::{HostFs, RealHost};
@@ -145,6 +146,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::StorageImportPool(params) => import_pool(&state, params, request_id).await,
         RpcRequest::StorageMount(params) => mount_pool(&state, params, request_id).await,
         RpcRequest::StorageUnmount(params) => unmount_pool(&state, params, request_id).await,
+        RpcRequest::StorageAutoUnmount(params) => {
+            auto_unmount_pool(&state, params, request_id).await
+        }
         RpcRequest::StorageScrub(params) => scrub_pool(&state, params, request_id).await,
         RpcRequest::StorageDestroyPool(params) => destroy_pool(&state, params, request_id).await,
         RpcRequest::StorageWipeDevice(params) => wipe_device(&state, params, request_id).await,
@@ -1798,6 +1802,147 @@ async fn mount_pool(
         None,
     )
     .await
+}
+
+/// 成员盘离线时的自动卸载：以 lazy umount 尽快脱离失联文件系统，避免继续写入。
+///
+/// 不需要用户票据（由 Core 的存储池监控在发现成员离线时触发）；仍执行路径策略、
+/// 挂载身份校验与审计。挂载点已经不存在时按幂等成功处理。
+async fn auto_unmount_pool(
+    state: &HelperState,
+    params: StorageAutoUnmountParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
+    let pool_id = PoolId::from_str(params.pool_id.trim()).map_err(|_| {
+        Problem::new(codes::VALIDATION, "pool_id 不是合法的 UUID")
+            .with_detail(params.pool_id.clone())
+    })?;
+    let _ = pool_id;
+    let mount_path = params.mount_path.trim().to_owned();
+    let umount =
+        ovonas_storage::mount::umount_command(&mount_path, true, false).map_err(storage_problem)?;
+    let planned = PlannedOperation::new(
+        OperationKind::Unmount,
+        storage_pool_id_target(&params.pool_id),
+        storage_pool_action_plan(&params.pool_id, OperationKind::Unmount.as_str()),
+        vec![umount],
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "auto_unmount": true,
+        "mount_path": mount_path,
+        "fs_uuid": params.fs_uuid,
+        "filesystem": params.filesystem,
+    }));
+    let audit_id = storage::audit_plan(&state.audit, request_id, &planned, "auto_unmount");
+
+    let scan = match storage::scan(state.host.as_ref()) {
+        Ok(scan) => scan,
+        Err(problem) => {
+            storage::audit_result(
+                &state.audit,
+                request_id,
+                &planned,
+                AuditOutcome::Failure,
+                serde_json::json!({
+                    "audit_id": audit_id.to_string(),
+                    "code": problem.code,
+                    "detail": problem.detail,
+                }),
+            );
+            return Err(problem);
+        }
+    };
+    let skip = if scan.mount_at(&mount_path).is_none() {
+        SkipRules {
+            skip_unmount: true,
+            ..SkipRules::default()
+        }
+    } else {
+        let entry = storage::ensure_mount_point_present(&scan, &mount_path)?;
+        let uuid_matches = entry.fs_uuid.as_deref() == Some(params.fs_uuid.trim());
+        let fstype_matches = entry.fs_type == params.filesystem.trim();
+        if !(uuid_matches || (entry.fs_uuid.is_none() && fstype_matches)) {
+            let problem = Problem::new(
+                codes::STORAGE_DEVICE_BUSY,
+                "挂载点上的文件系统与存储池记录不一致，拒绝自动卸载",
+            )
+            .with_detail(format!(
+                "{mount_path}：期望 UUID {} 或 {}，实际 {} / {}",
+                params.fs_uuid.trim(),
+                params.filesystem.trim(),
+                entry.fs_uuid.as_deref().unwrap_or("未知"),
+                entry.fs_type
+            ));
+            storage::audit_result(
+                &state.audit,
+                request_id,
+                &planned,
+                AuditOutcome::Denied,
+                serde_json::json!({
+                    "audit_id": audit_id.to_string(),
+                    "code": problem.code,
+                    "detail": problem.detail,
+                }),
+            );
+            return Err(problem);
+        }
+        SkipRules::default()
+    };
+    let planned = planned.with_skip(skip);
+    if let Err(problem) = validate_commands(&planned.steps) {
+        storage::audit_result(
+            &state.audit,
+            request_id,
+            &planned,
+            AuditOutcome::Denied,
+            serde_json::json!({
+                "audit_id": audit_id.to_string(),
+                "code": problem.code,
+                "detail": problem.detail,
+            }),
+        );
+        return Err(problem);
+    }
+    let steps =
+        match storage::execute_plan(state.executor.as_ref(), &state.audit, request_id, &planned)
+            .await
+        {
+            Ok(steps) => steps,
+            Err(problem) => {
+                storage::audit_result(
+                    &state.audit,
+                    request_id,
+                    &planned,
+                    AuditOutcome::Failure,
+                    serde_json::json!({
+                        "audit_id": audit_id.to_string(),
+                        "code": problem.code,
+                        "detail": problem.detail,
+                    }),
+                );
+                return Err(problem);
+            }
+        };
+    storage::audit_result(
+        &state.audit,
+        request_id,
+        &planned,
+        AuditOutcome::Success,
+        serde_json::json!({
+            "audit_id": audit_id.to_string(),
+            "steps": steps.len(),
+        }),
+    );
+    Ok(RpcResult::StorageOperation(StorageOperationOutcome {
+        operation: planned.op.as_str().to_owned(),
+        target: planned.target.clone(),
+        plan_digest: planned.digest.clone(),
+        steps,
+        fs_uuid: None,
+        message: None,
+    }))
 }
 
 async fn unmount_pool(

@@ -69,13 +69,6 @@ const SPECS: &[Spec] = &[
         note: "缺少后无法使用 Docker Runtime Provider",
     },
     Spec {
-        capability: "podman",
-        program: "podman",
-        class: DependencyClass::Recommended,
-        version_args: &["--version"],
-        note: "缺少后无法使用 Podman Runtime Provider",
-    },
-    Spec {
         capability: "compose",
         program: "docker-compose",
         class: DependencyClass::Optional,
@@ -200,28 +193,6 @@ pub fn check_with(prober: &Prober, os_release: &str) -> DependencyReport {
             version,
             path: found.map(|path| path.display().to_string()),
             note: (!present).then(|| spec.note.to_owned()),
-        });
-    }
-
-    // 容器运行时：docker 与 podman 同时存在时不是错误，但 ovoNAS 只能管理一个，
-    // 需要让用户明确选择（P4 Runtime Provider）。
-    let docker_present = items
-        .iter()
-        .any(|item| item.capability == "docker" && item.present);
-    let podman_present = items
-        .iter()
-        .any(|item| item.capability == "podman" && item.present);
-    if docker_present && podman_present {
-        items.push(DependencyItem {
-            capability: "container-runtime".to_owned(),
-            program: "docker+podman".to_owned(),
-            class: DependencyClass::Conflict,
-            present: true,
-            version: None,
-            path: None,
-            note: Some(
-                "检测到多个容器运行时，ovoNAS 只能管理其中一个，请在设置中明确选择".to_owned(),
-            ),
         });
     }
 
@@ -356,7 +327,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Apt, "smb") => &["samba"],
         (PackageManager::Apt, "nfs") => &["nfs-kernel-server"],
         (PackageManager::Apt, "docker") => &["docker.io"],
-        (PackageManager::Apt, "podman") => &["podman"],
         (PackageManager::Apt, "compose") => &["docker-compose-plugin"],
 
         (PackageManager::Dnf, "ext4") => &["e2fsprogs"],
@@ -365,7 +335,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Dnf, "smb") => &["samba"],
         (PackageManager::Dnf, "nfs") => &["nfs-utils"],
         (PackageManager::Dnf, "docker") => &["docker"],
-        (PackageManager::Dnf, "podman") => &["podman"],
         (PackageManager::Dnf, "compose") => &["docker-compose-plugin"],
 
         (PackageManager::Pacman, "ext4") => &["e2fsprogs"],
@@ -374,7 +343,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Pacman, "smb") => &["samba"],
         (PackageManager::Pacman, "nfs") => &["nfs-utils"],
         (PackageManager::Pacman, "docker") => &["docker"],
-        (PackageManager::Pacman, "podman") => &["podman"],
         (PackageManager::Pacman, "compose") => &["docker-compose"],
 
         (PackageManager::Zypper, "ext4") => &["e2fsprogs"],
@@ -383,7 +351,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Zypper, "smb") => &["samba"],
         (PackageManager::Zypper, "nfs") => &["nfs-kernel-server"],
         (PackageManager::Zypper, "docker") => &["docker"],
-        (PackageManager::Zypper, "podman") => &["podman"],
         (PackageManager::Zypper, "compose") => &["docker-compose"],
 
         (PackageManager::Apk, "ext4") => &["e2fsprogs"],
@@ -392,7 +359,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Apk, "smb") => &["samba"],
         (PackageManager::Apk, "nfs") => &["nfs-utils"],
         (PackageManager::Apk, "docker") => &["docker"],
-        (PackageManager::Apk, "podman") => &["podman"],
         (PackageManager::Apk, "compose") => &["docker-cli-compose"],
 
         _ => &[],
@@ -475,21 +441,23 @@ mod tests {
     }
 
     #[test]
-    fn conflict_is_reported_when_both_container_runtimes_exist() {
+    fn only_docker_is_checked_as_container_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["docker", "podman"] {
-            write_script(
-                dir.path(),
-                name,
-                "#!/bin/sh\necho \"$0 version 1.0\"\n",
-                0o755,
-            );
-        }
+        write_script(
+            dir.path(),
+            "docker",
+            "#!/bin/sh\necho \"docker version 1.0\"\n",
+            0o755,
+        );
         let prober = Prober::new(vec![dir.path().to_path_buf()]);
         let report = check_with(&prober, DEBIAN);
-        assert!(report.items.iter().any(|item| {
-            item.class == DependencyClass::Conflict && item.capability == "container-runtime"
-        }));
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|item| item.capability == "docker" && item.present)
+        );
+        assert!(!report.items.iter().any(|item| item.capability == "podman"));
     }
 
     #[test]

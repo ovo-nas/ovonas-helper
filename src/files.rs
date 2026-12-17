@@ -484,6 +484,12 @@ fn relative_components(path: &str) -> Result<Vec<String>, Problem> {
                 "路径不能包含 . 或 ..",
             ));
         }
+        if part == TRASH_DIR {
+            return Err(Problem::new(
+                codes::FORBIDDEN,
+                "回收站是内部目录，请通过回收站功能访问",
+            ));
+        }
         if part.len() > 255 {
             return Err(Problem::new(codes::FILE_PATH_INVALID, "单个路径组件过长"));
         }
@@ -631,6 +637,7 @@ pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
 
     let mut entries = Vec::new();
     let mut total = 0u64;
+    let at_root = components.is_empty();
     let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
 
@@ -646,6 +653,10 @@ pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
         };
         let name = item.file_name().to_string_lossy();
         if name == "." || name == ".." {
+            continue;
+        }
+        // 池根的回收站与文件系统恢复目录是内部实现，不通过文件浏览器/WebDAV/FTP 暴露。
+        if at_root && (name == TRASH_DIR || name == "lost+found") {
             continue;
         }
         let stat = match stat_at(&directory, &name) {

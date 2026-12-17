@@ -139,8 +139,14 @@ async fn reload(executor: &dyn CommandExecutor) -> (bool, Option<String>) {
     } else {
         let reason = if output.timed_out {
             "smbcontrol 超时".to_owned()
-        } else {
+        } else if output.stderr.trim().is_empty() {
             format!("smbcontrol 退出码 {:?}", output.exit_code)
+        } else {
+            format!(
+                "smbcontrol 退出码 {:?}：{}",
+                output.exit_code,
+                output.stderr.trim()
+            )
         };
         (false, Some(reason))
     }

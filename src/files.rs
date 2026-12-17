@@ -28,11 +28,13 @@ use nix::unistd::{
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
-    FileListResult, FileMkdirParams, FileOperationResult, FileReadChunkParams, FileReadChunkResult,
-    FileReadCloseParams, FileReadOpenParams, FileReadOpenResult, FileRenameParams,
-    FileRenameResult, FileStatParams, FileTrashParams, FileWriteAbortParams, FileWriteChunkParams,
-    FileWriteChunkResult, FileWriteCloseParams, FileWriteOpenParams, FileWriteOpenResult,
-    decode_file_chunk, encode_file_chunk, file_delete_digest, file_target,
+    FileListResult, FileMkdirParams, FileOperationResult, FilePurgeParams, FileReadChunkParams,
+    FileReadChunkResult, FileReadCloseParams, FileReadOpenParams, FileReadOpenResult,
+    FileRenameParams, FileRenameResult, FileStatParams, FileTrashEmptyParams, FileTrashListParams,
+    FileTrashListResult, FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams,
+    FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult, FileWriteCloseParams,
+    FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk, encode_file_chunk,
+    file_delete_digest, file_target,
 };
 use ovonas_storage::host::RealHost;
 use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
@@ -878,13 +880,24 @@ fn prepare_trash(mount_path: &str, identity: &FileIdentity) -> Result<(File, Fil
     // 换成符号链接，诱导 Helper 在池外创建/chown 目录。这里从池根开始逐级
     // `mkdirat` + `openat(O_NOFOLLOW)`。
     let root = open_root(mount_path)?;
-    let trash = ensure_dir_at(&root, TRASH_DIR, 0o700)?;
+    let trash_mode = if geteuid().is_root() { 0o711 } else { 0o700 };
+    let trash = ensure_dir_at(&root, TRASH_DIR, trash_mode)?;
     let uid_name = identity.uid.to_string();
     let user_dir = ensure_dir_at(&trash, &uid_name, 0o700)?;
     let meta_dir = ensure_dir_at(&user_dir, ".ovonas-meta", 0o700)?;
 
     if geteuid().is_root() {
-        for dir in [&trash, &user_dir, &meta_dir] {
+        // 回收站根目录由 root 持有且只允许遍历（0711）；每个用户的目录与元数据
+        // 目录才 chown 给目标 UID 并保持 0700，避免多用户时互相不可访问。
+        fchown(
+            trash.as_fd(),
+            Some(Uid::from_raw(0)),
+            Some(Gid::from_raw(0)),
+        )
+        .map_err(|error| map_nix(error, "设置回收站根目录属主"))?;
+        fchmod(trash.as_fd(), Mode::from_bits_truncate(0o711))
+            .map_err(|error| map_nix(error, "设置回收站根目录权限"))?;
+        for dir in [&user_dir, &meta_dir] {
             fchown(
                 dir.as_fd(),
                 Some(Uid::from_raw(identity.uid)),
@@ -896,6 +909,358 @@ fn prepare_trash(mount_path: &str, identity: &FileIdentity) -> Result<(File, Fil
         }
     }
     Ok((user_dir, meta_dir))
+}
+
+/// 打开当前用户回收站目录（以 Helper 进程权限打开固定内部目录，随后调用方切到目标 UID）。
+fn open_trash_dirs(root: &File, identity: &FileIdentity) -> Result<Option<(File, File)>, Problem> {
+    let trash = match openat(
+        root.as_fd(),
+        TRASH_DIR,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(nix::Error::ENOENT) => return Ok(None),
+        Err(error) => return Err(map_nix(error, "打开回收站目录")),
+    };
+    let uid_name = identity.uid.to_string();
+    let user_dir = match openat(
+        trash.as_fd(),
+        uid_name.as_str(),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(nix::Error::ENOENT) => return Ok(None),
+        Err(error) => return Err(map_nix(error, "打开用户回收站目录")),
+    };
+    let meta_dir = match openat(
+        user_dir.as_fd(),
+        ".ovonas-meta",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(nix::Error::ENOENT) => return Ok(None),
+        Err(error) => return Err(map_nix(error, "打开回收站元数据目录")),
+    };
+    Ok(Some((user_dir, meta_dir)))
+}
+
+fn validate_trash_name(name: &str) -> Result<String, Problem> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name == ".ovonas-meta"
+        || name.contains('/')
+        || name.contains('\0')
+        || name.len() > 255
+    {
+        return Err(Problem::new(codes::VALIDATION, "回收站条目名不合法"));
+    }
+    Ok(name.to_owned())
+}
+
+fn read_meta(meta_dir: &File, name: &str) -> Result<Option<serde_json::Value>, Problem> {
+    use std::io::Read as _;
+    let meta_name = format!("{name}.json");
+    let fd = match openat(
+        meta_dir.as_fd(),
+        meta_name.as_str(),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(nix::Error::ENOENT) => return Ok(None),
+        Err(error) => return Err(map_nix(error, "打开回收站元数据")),
+    };
+    let mut text = String::new();
+    File::from(fd)
+        .read_to_string(&mut text)
+        .map_err(|error| map_io(error, "读取回收站元数据"))?;
+    serde_json::from_str(&text).map(Some).map_err(|error| {
+        Problem::new(codes::INTERNAL, "回收站元数据损坏").with_detail(error.to_string())
+    })
+}
+
+fn kind_from_mode(stat: &nix::sys::stat::FileStat) -> &'static str {
+    match SFlag::from_bits_truncate(stat.st_mode) {
+        SFlag::S_IFDIR => "directory",
+        SFlag::S_IFREG => "file",
+        SFlag::S_IFLNK => "symlink",
+        _ => "other",
+    }
+}
+
+/// 递归删除回收站/永久删除目标，不跟随符号链接。
+fn remove_tree_at(parent: &File, name: &str, depth: u32) -> Result<(), Problem> {
+    if depth > 64 {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "目录嵌套过深"));
+    }
+    let stat = match fstatat(parent.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(nix::Error::ENOENT) => {
+            return Err(Problem::new(codes::FILE_NOT_FOUND, "目标不存在"));
+        }
+        Err(error) => return Err(map_nix(error, "检查目标")),
+    };
+    if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFDIR {
+        let fd = openat(
+            parent.as_fd(),
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| map_nix(error, "打开目录"))?;
+        let dir = File::from(fd);
+        let mut children = Vec::new();
+        {
+            let cloned: OwnedFd = dir
+                .try_clone()
+                .map_err(|error| map_io(error, "复制目录 fd"))?
+                .into();
+            let mut iter = Dir::from_fd(cloned).map_err(|error| map_nix(error, "读取目录"))?;
+            for item in iter.iter() {
+                let item = item.map_err(|error| map_nix(error, "读取目录项"))?;
+                let child = item.file_name().to_string_lossy().into_owned();
+                if child != "." && child != ".." {
+                    children.push(child);
+                }
+            }
+        }
+        for child in children {
+            remove_tree_at(&dir, &child, depth + 1)?;
+        }
+        drop(dir);
+        nix::unistd::unlinkat(parent.as_fd(), name, nix::unistd::UnlinkatFlags::RemoveDir)
+            .map_err(|error| map_nix(error, "删除目录"))?;
+    } else {
+        nix::unistd::unlinkat(
+            parent.as_fd(),
+            name,
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        )
+        .map_err(|error| map_nix(error, "删除文件"))?;
+    }
+    Ok(())
+}
+
+fn remove_meta(meta_dir: &File, name: &str) {
+    let meta_name = format!("{name}.json");
+    let _ = nix::unistd::unlinkat(
+        meta_dir.as_fd(),
+        meta_name.as_str(),
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    );
+}
+
+/// 列出当前用户在指定池的回收站条目。
+pub fn trash_list(params: FileTrashListParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let root = open_root(&params.mount_path)?;
+    let dirs = open_trash_dirs(&root, &params.identity)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let Some((user_dir, meta_dir)) = dirs else {
+        return Ok(FileOperationResult::TrashListing(FileTrashListResult {
+            items: Vec::new(),
+        }));
+    };
+    let mut names = Vec::new();
+    {
+        let cloned: OwnedFd = user_dir
+            .try_clone()
+            .map_err(|error| map_io(error, "复制回收站目录 fd"))?
+            .into();
+        let mut iter = Dir::from_fd(cloned).map_err(|error| map_nix(error, "读取回收站目录"))?;
+        for item in iter.iter() {
+            let item = item.map_err(|error| map_nix(error, "读取回收站目录项"))?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == "." || name == ".." || name == ".ovonas-meta" {
+                continue;
+            }
+            names.push(name);
+        }
+    }
+    names.sort();
+    let mut items = Vec::with_capacity(names.len());
+    for name in names {
+        let stat = match stat_at(&user_dir, &name) {
+            Ok(stat) => stat,
+            Err(_) => continue,
+        };
+        let meta = read_meta(&meta_dir, &name).ok().flatten();
+        let original_path = meta
+            .as_ref()
+            .and_then(|value| value.get("original_path"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let deleted_at = meta
+            .as_ref()
+            .and_then(|value| value.get("deleted_at"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let size_bytes = u64::try_from(stat.st_size.max(0)).unwrap_or(0);
+        items.push(TrashItem {
+            trashed_name: name.clone(),
+            original_path,
+            trashed_to: format!("{TRASH_DIR}/{}/{}", params.identity.uid, name),
+            deleted_at,
+            size_bytes,
+            kind: kind_from_mode(&stat).to_owned(),
+            mode: stat.st_mode & 0o7777,
+        });
+    }
+    Ok(FileOperationResult::TrashListing(FileTrashListResult {
+        items,
+    }))
+}
+
+/// 恢复回收站条目到原路径（不覆盖已存在的目标）。
+pub fn trash_restore(params: FileTrashRestoreParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let name = validate_trash_name(&params.trashed_name)?;
+    let _op = op_guard();
+    let root = open_root(&params.mount_path)?;
+    let dirs = open_trash_dirs(&root, &params.identity)?;
+    let Some((user_dir, meta_dir)) = dirs else {
+        return Err(Problem::new(codes::FILE_NOT_FOUND, "回收站中没有该条目"));
+    };
+    let meta = read_meta(&meta_dir, &name)?
+        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "回收站条目缺少元数据"))?;
+    let original_path = meta
+        .get("original_path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if original_path.is_empty() {
+        return Err(Problem::new(codes::FILE_NOT_FOUND, "回收站条目缺少原路径"));
+    }
+    let components = relative_components(&original_path)?;
+    if components.is_empty() {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "不能恢复到池根"));
+    }
+    ensure_no_leases(&params.mount_path, &original_path)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let (parent, original_name) = open_parent(&root, &components)?;
+    if fstatat(
+        parent.as_fd(),
+        original_name.as_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    )
+    .is_ok()
+    {
+        return Err(
+            Problem::new(codes::FILE_CONFLICT, "原路径已存在，无法恢复").with_detail(original_path)
+        );
+    }
+    rustix::fs::renameat_with(
+        user_dir.as_fd(),
+        name.as_str(),
+        parent.as_fd(),
+        original_name.as_str(),
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(|error| match error {
+        rustix::io::Errno::EXIST => Problem::new(codes::FILE_CONFLICT, "原路径已存在，无法恢复"),
+        other => map_io(other.into(), "恢复回收站条目失败"),
+    })?;
+    remove_meta(&meta_dir, &name);
+    let stat = stat_at(&parent, &original_name)?;
+    Ok(FileOperationResult::Restored(FileRenameResult {
+        entry: entry_from_stat(&original_name, &stat, None),
+    }))
+}
+
+/// 永久删除回收站中的单个条目。
+pub fn trash_purge(params: FileTrashPurgeParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let name = validate_trash_name(&params.trashed_name)?;
+    let _op = op_guard();
+    let root = open_root(&params.mount_path)?;
+    let dirs = open_trash_dirs(&root, &params.identity)?;
+    let Some((user_dir, meta_dir)) = dirs else {
+        return Err(Problem::new(codes::FILE_NOT_FOUND, "回收站中没有该条目"));
+    };
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    remove_tree_at(&user_dir, &name, 0)?;
+    remove_meta(&meta_dir, &name);
+    Ok(FileOperationResult::Purged)
+}
+
+/// 清空当前用户在指定池的全部回收站条目。
+pub fn trash_empty(params: FileTrashEmptyParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let _op = op_guard();
+    let root = open_root(&params.mount_path)?;
+    let dirs = open_trash_dirs(&root, &params.identity)?;
+    let Some((user_dir, meta_dir)) = dirs else {
+        return Ok(FileOperationResult::TrashEmptied { count: 0 });
+    };
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    let mut names = Vec::new();
+    {
+        let cloned: OwnedFd = user_dir
+            .try_clone()
+            .map_err(|error| map_io(error, "复制回收站目录 fd"))?
+            .into();
+        let mut iter = Dir::from_fd(cloned).map_err(|error| map_nix(error, "读取回收站目录"))?;
+        for item in iter.iter() {
+            let item = item.map_err(|error| map_nix(error, "读取回收站目录项"))?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name != "." && name != ".." && name != ".ovonas-meta" {
+                names.push(name);
+            }
+        }
+    }
+    let mut count = 0u64;
+    for name in names {
+        remove_tree_at(&user_dir, &name, 0)?;
+        remove_meta(&meta_dir, &name);
+        count += 1;
+    }
+    // 清理可能残留的孤立元数据文件。
+    let mut meta_names = Vec::new();
+    {
+        let cloned: OwnedFd = meta_dir
+            .try_clone()
+            .map_err(|error| map_io(error, "复制元数据目录 fd"))?
+            .into();
+        let mut iter = Dir::from_fd(cloned).map_err(|error| map_nix(error, "读取元数据目录"))?;
+        for item in iter.iter() {
+            let item = item.map_err(|error| map_nix(error, "读取元数据目录项"))?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name != "." && name != ".." {
+                meta_names.push(name);
+            }
+        }
+    }
+    for name in meta_names {
+        let _ = nix::unistd::unlinkat(
+            meta_dir.as_fd(),
+            name.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+    }
+    Ok(FileOperationResult::TrashEmptied { count })
+}
+
+/// 直接永久删除文件或目录（Shift+Delete），不进入回收站。
+pub fn purge_path(params: FilePurgeParams) -> Result<FileOperationResult, Problem> {
+    validate_mount(&params.mount_path)?;
+    let components = relative_components(&params.path)?;
+    if components.is_empty() {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "不能永久删除池根"));
+    }
+    let _op = op_guard();
+    ensure_no_leases(&params.mount_path, &params.path)?;
+    let root = open_root(&params.mount_path)?;
+    let (parent, name) = open_parent(&root, &components)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
+    remove_tree_at(&parent, &name, 0)?;
+    Ok(FileOperationResult::Purged)
 }
 
 fn ensure_dir_at(parent: &File, name: &str, mode: u32) -> Result<File, Problem> {

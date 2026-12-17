@@ -204,6 +204,141 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             })
             .await
         }
+        RpcRequest::FileTrashList(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_trash_list")
+            {
+                return *response;
+            }
+            let detail = serde_json::json!({ "pool": params.pool_id });
+            run_file(
+                &state,
+                request_id,
+                "file_trash_list",
+                Some(detail),
+                move || files::trash_list(params),
+            )
+            .await
+        }
+        RpcRequest::FileTrashRestore(mut params) => {
+            if let Err(response) = resolve_or_deny(
+                &state,
+                &mut params.identity,
+                request_id,
+                "file_trash_restore",
+            ) {
+                return *response;
+            }
+            let detail = serde_json::json!({
+                "pool": params.pool_id,
+                "trashed_name": params.trashed_name,
+            });
+            run_file(
+                &state,
+                request_id,
+                "file_trash_restore",
+                Some(detail),
+                move || files::trash_restore(params),
+            )
+            .await
+        }
+        RpcRequest::FileTrashPurge(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_trash_purge")
+            {
+                return *response;
+            }
+            let target =
+                ovonas_common::rpc::file_trash_purge_target(&params.pool_id, &params.trashed_name);
+            let digest =
+                ovonas_common::rpc::file_trash_purge_digest(&params.pool_id, &params.trashed_name);
+            let detail = serde_json::json!({
+                "pool": params.pool_id,
+                "trashed_name": params.trashed_name,
+            });
+            match verify_file_purge_ticket(
+                &state,
+                request_id,
+                "file_trash_purge",
+                &params.ticket,
+                &target,
+                &digest,
+                &detail,
+            ) {
+                Ok(()) => {
+                    run_file(
+                        &state,
+                        request_id,
+                        "file_trash_purge",
+                        Some(detail),
+                        move || files::trash_purge(params),
+                    )
+                    .await
+                }
+                Err(problem) => Err(problem),
+            }
+        }
+        RpcRequest::FileTrashEmpty(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_trash_empty")
+            {
+                return *response;
+            }
+            let target = ovonas_common::rpc::file_trash_empty_target(&params.pool_id);
+            let digest = ovonas_common::rpc::file_trash_empty_digest(&params.pool_id);
+            let detail = serde_json::json!({ "pool": params.pool_id });
+            match verify_file_purge_ticket(
+                &state,
+                request_id,
+                "file_trash_empty",
+                &params.ticket,
+                &target,
+                &digest,
+                &detail,
+            ) {
+                Ok(()) => {
+                    run_file(
+                        &state,
+                        request_id,
+                        "file_trash_empty",
+                        Some(detail),
+                        move || files::trash_empty(params),
+                    )
+                    .await
+                }
+                Err(problem) => Err(problem),
+            }
+        }
+        RpcRequest::FilePurge(mut params) => {
+            if let Err(response) =
+                resolve_or_deny(&state, &mut params.identity, request_id, "file_purge")
+            {
+                return *response;
+            }
+            let target = ovonas_common::rpc::file_purge_target(&params.pool_id, &params.path);
+            let digest = ovonas_common::rpc::file_purge_digest(&params.pool_id, &params.path);
+            let detail = serde_json::json!({
+                "pool": params.pool_id,
+                "path": params.path,
+            });
+            match verify_file_purge_ticket(
+                &state,
+                request_id,
+                "file_purge",
+                &params.ticket,
+                &target,
+                &digest,
+                &detail,
+            ) {
+                Ok(()) => {
+                    run_file(&state, request_id, "file_purge", Some(detail), move || {
+                        files::purge_path(params)
+                    })
+                    .await
+                }
+                Err(problem) => Err(problem),
+            }
+        }
         RpcRequest::FileWriteOpen(mut params) => {
             if let Err(response) =
                 resolve_or_deny(&state, &mut params.identity, request_id, "file_write_open")
@@ -394,6 +529,39 @@ where
 
 /// 删除文件：先独立校验一次性票据（绑定 `file.delete` + 池/路径 + 摘要），
 /// 再交给阻塞的文件模块。票据校验失败不会消费票据。
+fn verify_file_purge_ticket(
+    state: &HelperState,
+    request_id: RequestId,
+    method: &'static str,
+    ticket: &ovonas_common::rpc::TicketUse,
+    target: &str,
+    digest: &str,
+    detail: &serde_json::Value,
+) -> Result<(), Problem> {
+    if let Err(error) = state.tickets.verify_and_consume(
+        &ticket.token,
+        OperationKind::FilePurge,
+        target,
+        digest,
+        Utc::now(),
+    ) {
+        let problem = Problem::from(error);
+        let mut detail = detail.clone();
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("code".to_owned(), serde_json::json!(problem.code));
+        }
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(detail),
+        );
+        return Err(problem);
+    }
+    Ok(())
+}
+
 async fn delete_file(
     state: &HelperState,
     mut params: ovonas_common::rpc::FileDeleteParams,

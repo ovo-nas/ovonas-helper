@@ -18,14 +18,14 @@ use ovonas_common::rpc::{
     GetServiceStatusParams, GetSystemInfoParams, GetSystemMetricsParams, IdentityListParams,
     IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, OperationKind, PingParams,
     Pong, Request, Response, RpcRequest, RpcResult, StorageAutoUnmountParams,
-    StorageCreatePoolParams, StorageDestroyPoolParams, StorageImportPoolParams,
-    StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
+    StorageBtrfsDeviceAddParams, StorageCreatePoolParams, StorageDestroyPoolParams,
+    StorageImportPoolParams, StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
     StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams,
     TicketAccepted, TicketGrant, TicketUse, VerifyPasswordParams, operation_digest,
-    storage_partition_plan, storage_partition_target, storage_pool_action_digest,
-    storage_pool_action_plan, storage_pool_destroy_digest, storage_pool_destroy_plan,
-    storage_pool_id_target, storage_pool_target, storage_wipe_digest, storage_wipe_plan,
-    user_identity_digest,
+    storage_btrfs_device_add_plan, storage_partition_plan, storage_partition_target,
+    storage_pool_action_digest, storage_pool_action_plan, storage_pool_destroy_digest,
+    storage_pool_destroy_plan, storage_pool_id_target, storage_pool_target, storage_wipe_digest,
+    storage_wipe_plan, user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::host::{HostFs, RealHost};
@@ -150,6 +150,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             auto_unmount_pool(&state, params, request_id).await
         }
         RpcRequest::StorageScrub(params) => scrub_pool(&state, params, request_id).await,
+        RpcRequest::StorageBtrfsDeviceAdd(params) => {
+            btrfs_device_add(&state, params, request_id).await
+        }
         RpcRequest::StorageDestroyPool(params) => destroy_pool(&state, params, request_id).await,
         RpcRequest::StorageWipeDevice(params) => wipe_device(&state, params, request_id).await,
         RpcRequest::StorageDiskPartition(params) => {
@@ -2017,6 +2020,95 @@ async fn scrub_pool(
         Ok(SkipRules::default())
     });
 
+    run_high_risk(
+        state,
+        request_id,
+        &params.ticket,
+        planned,
+        Vec::new(),
+        verify,
+        None,
+    )
+    .await
+}
+
+/// Btrfs 在线扩容：向已挂载的 Btrfs 文件系统添加一块干净的空闲磁盘。
+async fn btrfs_device_add(
+    state: &HelperState,
+    params: StorageBtrfsDeviceAddParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    crate::policy::ensure_mount(&params.mount_path)?;
+    let pool_id = PoolId::from_str(params.pool_id.trim()).map_err(|_| {
+        Problem::new(codes::VALIDATION, "pool_id 不是合法的 UUID")
+            .with_detail(params.pool_id.clone())
+    })?;
+    let _ = pool_id;
+    let device = storage::parse_device(&params.device)?;
+    let existing_devices = storage::parse_devices(&params.existing_devices)?;
+    if existing_devices
+        .iter()
+        .any(|existing| existing.as_path() == device.as_path())
+    {
+        return Err(
+            Problem::new(codes::CONFLICT, "目标设备已经是该存储池的成员")
+                .with_detail(device.as_path()),
+        );
+    }
+    let step =
+        ovonas_storage::filesystem::btrfs::device_add(params.mount_path.trim(), &device.as_path())
+            .map_err(storage_problem)?;
+    let planned = PlannedOperation::new(
+        OperationKind::BtrfsDeviceAdd,
+        storage_pool_id_target(&params.pool_id),
+        storage_btrfs_device_add_plan(&params.pool_id, &device.as_path()),
+        vec![step],
+        DEFAULT_TIMEOUT,
+    )
+    .with_context(serde_json::json!({
+        "pool": params.pool_name,
+        "mount_path": params.mount_path,
+        "fs_uuid": params.fs_uuid,
+        "device": device.as_path(),
+    }));
+
+    let mount_path = params.mount_path.clone();
+    let fs_uuid = params.fs_uuid.trim().to_owned();
+    let expected_device = device;
+    let existing_paths: Vec<String> = existing_devices.iter().map(|item| item.as_path()).collect();
+    let verify: VerifyFn = Box::new(move |scan, host| {
+        let entry = ensure_mount_point_present(scan, &mount_path)?;
+        ensure_mounted_fs_matches(host, entry, &fs_uuid, &mount_path)?;
+        if entry.fs_type != "btrfs" {
+            return Err(
+                Problem::new(codes::VALIDATION, "只有 Btrfs 存储池支持在线扩容")
+                    .with_detail(format!("{mount_path} 当前文件系统为 {}", entry.fs_type)),
+            );
+        }
+        let device_path = expected_device.as_path();
+        if existing_paths.iter().any(|path| path == &device_path) {
+            return Err(
+                Problem::new(codes::CONFLICT, "目标设备已经是该存储池的成员")
+                    .with_detail(device_path),
+            );
+        }
+        let found = storage::ensure_destructive_target(scan, host, &expected_device)?;
+        if !found.partitions.is_empty() {
+            return Err(Problem::new(
+                codes::CONFLICT,
+                "目标设备存在分区，请先清理分区表和文件系统签名",
+            )
+            .with_detail(device_path));
+        }
+        let by_uuid = ovonas_storage::mount::uuid_by_kernel_name(host);
+        if by_uuid.contains_key(&found.name) {
+            return Err(
+                Problem::new(codes::CONFLICT, "目标设备上已有文件系统签名，请先擦除签名")
+                    .with_detail(device_path),
+            );
+        }
+        Ok(SkipRules::default())
+    });
     run_high_risk(
         state,
         request_id,

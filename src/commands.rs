@@ -492,6 +492,27 @@ fn validate_btrfs(args: &[String]) -> Result<(), Problem> {
             }
             Ok(())
         }
+        "device" => {
+            let action = args
+                .get(index)
+                .ok_or_else(|| rejected("btrfs device 缺少动作"))?;
+            if action != "add" {
+                return Err(rejected(format!("btrfs device 动作不允许：{action}")));
+            }
+            index += 1;
+            let device = args
+                .get(index)
+                .ok_or_else(|| rejected("btrfs device add 缺少设备"))?;
+            ensure_device(device)?;
+            let mount = args
+                .get(index + 1)
+                .ok_or_else(|| rejected("btrfs device add 缺少挂载点"))?;
+            ensure_mount_point(mount)?;
+            if args.len() != index + 2 {
+                return Err(rejected("btrfs device add 参数过多"));
+            }
+            Ok(())
+        }
         "filesystem" => {
             let action = args
                 .get(index)
@@ -1128,6 +1149,7 @@ mod tests {
             "e2fsck -f -n /dev/disk/by-id/ata-a",
             "btrfs scrub start -B /mnt/media",
             "btrfs filesystem usage -b /mnt/media",
+            "btrfs device add /dev/disk/by-id/ata-b /mnt/media",
         ];
         for line in cases {
             let mut parts = line.split(' ');
@@ -1188,8 +1210,8 @@ mod tests {
     #[test]
     fn rejects_btrfs_subcommands_outside_the_whitelist() {
         for line in [
-            "btrfs device add /dev/disk/by-id/ata-a /mnt/media",
             "btrfs device remove /dev/disk/by-id/ata-a /mnt/media",
+            "btrfs device add /dev/sda /mnt/media",
             "btrfs balance start /mnt/media",
             "btrfs subvolume delete /mnt/media/sub",
         ] {

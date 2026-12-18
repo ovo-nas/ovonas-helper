@@ -7,7 +7,7 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 | 模块 | 职责 |
 |---|---|
 | `service.rs` | RPC 分发、票据校验、计划执行、审计 |
-| `storage/` | 设备/计划执行、系统盘锁定、挂载/卸载/Scrub/销毁/擦除、Btrfs UUID 解析 |
+| `storage/` | 设备/计划执行、系统盘锁定、挂载/卸载/Scrub/销毁/擦除、Btrfs UUID 解析与在线扩容 |
 | `files.rs` | 路径安全校验、`openat` 文件读写会话、上传租约、路径锁、回收站与永久删除、移动清理 |
 | `smb.rs` / `nfs.rs` | 生成 Samba include / NFS exports，调用 `smbcontrol` / `exportfs`；`smbpasswd` 密码同步 |
 | `identity.rs` | ovoNAS user_id ↔ 宿主机 UID/GID 映射（持久化、权限校验） |
@@ -19,10 +19,11 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 
 ## RPC 与安全
 
-- 47 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
+- 48 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
 - `SO_PEERCRED` 对端校验，`core_uid=0` fail-closed。
 - 危险存储操作必须携带一次性 HMAC 票据；Helper 独立重建计划并重算摘要后校验消费。
 - 文件 RPC 独立校验 identity 与路径；所有文件操作经 `CredentialGuard` 切换目标 UID/GID，不跟随符号链接。
+- Btrfs 在线扩容 `storage_btrfs_device_add`：校验挂载 UUID/filesystem=btrfs、新设备为干净整盘（非系统盘、无分区、无文件系统签名、未挂载/无 holders），再执行 `btrfs device add`。
 - 命令白名单不包含包管理器、Shell、任意 git/docker 控制命令。
 - 成员离线自动卸载 RPC `storage_auto_unmount` 为内部无票据操作，但仅做 lazy `umount -l`、路径策略与挂载源校验并写审计。
 - 不要给 Helper unit 加 `PrivateTmp=yes` / `PrivateMounts=yes` / `ProtectSystem=strict` / `ReadWritePaths=`，否则 Helper 的挂载会对宿主机不可见；使用 `NoNewPrivileges`、`SystemCallFilter=@system-service @mount`、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`。

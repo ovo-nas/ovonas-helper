@@ -46,6 +46,12 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "smbcontrol",
     "smbpasswd",
     "chpasswd",
+    "useradd",
+    "usermod",
+    "userdel",
+    "groupadd",
+    "groupmod",
+    "groupdel",
     "exportfs",
     "docker",
     "sfdisk",
@@ -170,6 +176,12 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
         "chpasswd" => validate_chpasswd(&spec.args),
+        "useradd" => validate_useradd(&spec.args),
+        "usermod" => validate_usermod(&spec.args),
+        "userdel" => validate_userdel(&spec.args),
+        "groupadd" => validate_groupadd(&spec.args),
+        "groupmod" => validate_groupmod(&spec.args),
+        "groupdel" => validate_groupdel(&spec.args),
         "docker" => validate_docker(&spec.args),
         "sfdisk" => validate_sfdisk(spec),
         "ovonas-zerofill" => validate_zerofill(&spec.args),
@@ -208,6 +220,104 @@ pub fn ensure_host_username(name: &str) -> Result<(), Problem> {
         return Err(rejected("宿主机用户名包含非法字符"));
     }
     Ok(())
+}
+
+pub(crate) fn ensure_linux_username(name: &str) -> Result<(), Problem> {
+    if name.is_empty() || name.len() > 32 {
+        return Err(rejected("Linux 用户名长度不合法"));
+    }
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_');
+    let rest_ok = chars
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-' | '.'));
+    if !first_ok || !rest_ok {
+        return Err(rejected(format!("Linux 用户名不合法：{name}")));
+    }
+    Ok(())
+}
+
+fn ensure_host_id_arg(value: &str) -> Result<u32, Problem> {
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|_| rejected(format!("UID/GID 不是合法数字：{value}")))?;
+    if !(1_000..=60_000).contains(&parsed) {
+        return Err(rejected(format!("UID/GID 超出允许范围：{value}")));
+    }
+    Ok(parsed)
+}
+
+fn validate_useradd(args: &[String]) -> Result<(), Problem> {
+    if args.len() != 8
+        || args[0] != "-M"
+        || args[1] != "-s"
+        || args[2] != "/usr/sbin/nologin"
+        || args[3] != "-u"
+        || args[5] != "-g"
+    {
+        return Err(rejected(
+            "useradd 只允许固定模板：-M -s /usr/sbin/nologin -u <uid> -g <gid> <name>",
+        ));
+    }
+    ensure_host_id_arg(&args[4])?;
+    ensure_host_id_arg(&args[6])?;
+    ensure_linux_username(&args[7])
+}
+
+fn validate_groupadd(args: &[String]) -> Result<(), Problem> {
+    if args.len() != 3 || args[0] != "-g" {
+        return Err(rejected("groupadd 只允许：-g <gid> <name>"));
+    }
+    ensure_host_id_arg(&args[1])?;
+    ensure_linux_username(&args[2])
+}
+
+fn validate_usermod(args: &[String]) -> Result<(), Problem> {
+    match args {
+        [flag, value, name] if flag == "-l" => {
+            ensure_linux_username(value)?;
+            ensure_linux_username(name)
+        }
+        [flag, value, name] if flag == "-u" || flag == "-g" => {
+            ensure_host_id_arg(value)?;
+            ensure_linux_username(name)
+        }
+        _ => Err(rejected("usermod 只允许 -l/-u/-g 的受控改名与 ID 调整")),
+    }
+}
+
+fn validate_groupmod(args: &[String]) -> Result<(), Problem> {
+    if args.len() != 3 {
+        return Err(rejected(
+            "groupmod 只允许 -n <new> <old> 或 -g <gid> <name>",
+        ));
+    }
+    match args[0].as_str() {
+        "-n" => {
+            ensure_linux_username(&args[1])?;
+            ensure_linux_username(&args[2])
+        }
+        "-g" => {
+            ensure_host_id_arg(&args[1])?;
+            ensure_linux_username(&args[2])
+        }
+        _ => Err(rejected("groupmod 只允许 -n 或 -g")),
+    }
+}
+
+fn validate_userdel(args: &[String]) -> Result<(), Problem> {
+    if args.len() != 1 {
+        return Err(rejected("userdel 只接受一个用户名参数"));
+    }
+    ensure_linux_username(&args[0])
+}
+
+fn validate_groupdel(args: &[String]) -> Result<(), Problem> {
+    if args.len() != 1 {
+        return Err(rejected("groupdel 只接受一个组名参数"));
+    }
+    ensure_linux_username(&args[0])
 }
 
 fn validate_chpasswd(args: &[String]) -> Result<(), Problem> {
@@ -1116,12 +1226,79 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 17);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 23);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),
                 "{program} 不得出现在白名单"
             );
+        }
+    }
+
+    #[test]
+    fn linux_user_commands_use_strict_templates() {
+        let ok: Vec<Vec<String>> = vec![
+            [
+                "-M",
+                "-s",
+                "/usr/sbin/nologin",
+                "-u",
+                "10100",
+                "-g",
+                "10100",
+                "alice",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            ["-g", "10100", "alice"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ["-l", "alice2", "alice"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ["-n", "alice2", "alice"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ["alice2"].into_iter().map(str::to_owned).collect(),
+        ];
+        for args in ok {
+            let program = if args[0] == "-M" {
+                "useradd"
+            } else if args[0] == "-n" {
+                "groupmod"
+            } else if args[0] == "-l" {
+                "usermod"
+            } else if args[0] == "-g" {
+                "groupadd"
+            } else {
+                "userdel"
+            };
+            assert!(
+                validate_command(&CommandSpec::new(program).args(args)).is_ok(),
+                "{program} 合法模板应通过"
+            );
+        }
+        for spec in [
+            CommandSpec::new("useradd").args(["-u", "0", "root2"]),
+            CommandSpec::new("useradd").args([
+                "-M",
+                "-s",
+                "/bin/bash",
+                "-u",
+                "10100",
+                "-g",
+                "10100",
+                "alice",
+            ]),
+            CommandSpec::new("usermod").args(["-s", "/bin/sh", "alice"]),
+            CommandSpec::new("userdel").args(["-r", "alice"]),
+            CommandSpec::new("groupdel").args(["bad name"]),
+        ] {
+            assert!(validate_command(&spec).is_err(), "{spec:?} 必须被拒绝");
         }
     }
 

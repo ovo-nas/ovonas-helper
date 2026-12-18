@@ -10,24 +10,25 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use nix::unistd::{Uid, User};
+use nix::unistd::{Gid, Group, Uid, User};
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::{PoolId, RequestId};
 use ovonas_common::rpc::{
     CheckDependenciesParams, ConsumeTicketParams, FileIdentity, GetNetworkInfoParams,
     GetServiceStatusParams, GetSystemInfoParams, GetSystemMetricsParams, IdentityListParams,
-    IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, OperationKind, PingParams,
-    Pong, Request, Response, RpcRequest, RpcResult, StorageAutoMountParams,
-    StorageAutoUnmountParams, StorageBtrfsDeviceAddParams, StorageCreatePoolParams,
-    StorageDestroyPoolParams, StorageImportPoolParams, StorageListDevicesParams,
-    StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
-    StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse,
-    UserAuthResult, UserAuthenticateParams, UserPasswordResult, UserSetPasswordParams,
-    VerifyPasswordParams, operation_digest, storage_btrfs_device_add_plan, storage_partition_plan,
-    storage_partition_target, storage_pool_action_digest, storage_pool_action_plan,
-    storage_pool_destroy_digest, storage_pool_destroy_plan, storage_pool_id_target,
-    storage_pool_target, storage_wipe_digest, storage_wipe_plan, user_identity_digest,
+    IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, LinuxUserDeleteParams,
+    LinuxUserEnsureParams, LinuxUserResult, LinuxUserSyncParams, OperationKind, PingParams, Pong,
+    Request, Response, RpcRequest, RpcResult, StorageAutoMountParams, StorageAutoUnmountParams,
+    StorageBtrfsDeviceAddParams, StorageCreatePoolParams, StorageDestroyPoolParams,
+    StorageImportPoolParams, StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
+    StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams,
+    TicketAccepted, TicketGrant, TicketUse, UserAuthResult, UserAuthenticateParams,
+    UserPasswordResult, UserSetPasswordParams, VerifyPasswordParams, operation_digest,
+    storage_btrfs_device_add_plan, storage_partition_plan, storage_partition_target,
+    storage_pool_action_digest, storage_pool_action_plan, storage_pool_destroy_digest,
+    storage_pool_destroy_plan, storage_pool_id_target, storage_pool_target, storage_wipe_digest,
+    storage_wipe_plan, user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::CommandSpec;
@@ -139,6 +140,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
         RpcRequest::UserAuthenticate(params) => user_authenticate(&state, params, request_id).await,
         RpcRequest::UserSetPassword(params) => user_set_password(&state, params, request_id).await,
+        RpcRequest::LinuxUserEnsure(params) => linux_user_ensure(&state, params, request_id).await,
+        RpcRequest::LinuxUserSync(params) => linux_user_sync(&state, params, request_id).await,
+        RpcRequest::LinuxUserDelete(params) => linux_user_delete(&state, params, request_id).await,
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
@@ -1007,6 +1011,401 @@ fn identity_list(
     Ok(RpcResult::Identity(IdentityOperationResult::Listing(
         entries,
     )))
+}
+
+async fn exec_account_command(
+    state: &HelperState,
+    program: &str,
+    args: &[String],
+) -> Result<(), Problem> {
+    let spec = CommandSpec::new(program).args(args.iter().cloned());
+    validate_commands(std::slice::from_ref(&spec))?;
+    let output = state
+        .executor
+        .run(&spec, std::time::Duration::from_secs(30))
+        .await;
+    if !output.success {
+        return Err(Problem::new(codes::INTERNAL, format!("{program} 执行失败"))
+            .with_detail(output.stderr.trim().to_owned()));
+    }
+    Ok(())
+}
+
+fn ensure_host_uid_gid(uid: u32, gid: u32) -> Result<(), Problem> {
+    if !(1_000..=60_000).contains(&uid) || !(1_000..=60_000).contains(&gid) {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "宿主机 UID/GID 超出允许范围（1000..=60000）",
+        ));
+    }
+    Ok(())
+}
+
+async fn linux_user_ensure(
+    state: &HelperState,
+    params: LinuxUserEnsureParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let username = params.username.trim().to_owned();
+    crate::commands::ensure_linux_username(&username)?;
+    ensure_host_uid_gid(params.uid, params.gid)?;
+    let detail = serde_json::json!({
+        "username": username,
+        "uid": params.uid,
+        "gid": params.gid,
+    });
+    let result = async {
+        if let Some(existing) = User::from_name(&username).map_err(|error| {
+            Problem::new(codes::INTERNAL, "查询宿主机用户失败").with_detail(error.to_string())
+        })? {
+            if existing.uid.as_raw() == params.uid && existing.gid.as_raw() == params.gid {
+                return Ok(UserAction::Unchanged);
+            }
+            return Err(Problem::new(
+                codes::CONFLICT,
+                "宿主机已存在同名 Linux 用户，但 UID/GID 与请求不一致",
+            )
+            .with_detail(format!(
+                "linux uid={} gid={}",
+                existing.uid.as_raw(),
+                existing.gid.as_raw()
+            )));
+        }
+        if let Some(owner) = User::from_uid(Uid::from_raw(params.uid)).map_err(|error| {
+            Problem::new(codes::INTERNAL, "查询宿主机 UID 失败").with_detail(error.to_string())
+        })? {
+            return Err(
+                Problem::new(codes::CONFLICT, "宿主机 UID 已被其他 Linux 用户占用")
+                    .with_detail(owner.name),
+            );
+        }
+        let mut created_group = false;
+        let group_exists = Group::from_gid(Gid::from_raw(params.gid))
+            .map_err(|error| {
+                Problem::new(codes::INTERNAL, "查询宿主机用户组失败").with_detail(error.to_string())
+            })?
+            .is_some();
+        if !group_exists {
+            exec_account_command(
+                state,
+                "groupadd",
+                &["-g".to_owned(), params.gid.to_string(), username.clone()],
+            )
+            .await?;
+            created_group = true;
+        }
+        let args = vec![
+            "-M".to_owned(),
+            "-s".to_owned(),
+            "/usr/sbin/nologin".to_owned(),
+            "-u".to_owned(),
+            params.uid.to_string(),
+            "-g".to_owned(),
+            params.gid.to_string(),
+            username.clone(),
+        ];
+        if let Err(error) = exec_account_command(state, "useradd", &args).await {
+            if created_group {
+                let _ =
+                    exec_account_command(state, "groupdel", std::slice::from_ref(&username)).await;
+            }
+            return Err(error);
+        }
+        Ok(UserAction::Changed)
+    }
+    .await;
+    match result {
+        Ok(action) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_ensure",
+                AuditOutcome::Success,
+                Some(detail),
+            );
+            Ok(RpcResult::LinuxUser(LinuxUserResult {
+                username,
+                uid: params.uid,
+                gid: params.gid,
+                changed: action == UserAction::Changed,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_ensure",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code, "username": username })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum UserAction {
+    Changed,
+    Unchanged,
+}
+
+async fn linux_user_sync(
+    state: &HelperState,
+    params: LinuxUserSyncParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let new_username = params.new_username.trim().to_owned();
+    crate::commands::ensure_linux_username(&new_username)?;
+    ensure_host_uid_gid(params.new_uid, params.new_gid)?;
+    let detail = serde_json::json!({
+        "user_id": params.user_id,
+        "old_username": params.old_username,
+        "new_username": new_username,
+        "old_uid": params.old_uid,
+        "new_uid": params.new_uid,
+        "old_gid": params.old_gid,
+        "new_gid": params.new_gid,
+    });
+    let result = async {
+        let host_user = User::from_uid(Uid::from_raw(params.old_uid))
+            .map_err(|error| {
+                Problem::new(codes::INTERNAL, "查询宿主机用户失败").with_detail(error.to_string())
+            })?
+            .ok_or_else(|| {
+                Problem::new(codes::CONFLICT, "宿主机不存在当前映射的 Linux 用户")
+                    .with_detail(format!("uid={}", params.old_uid))
+            })?;
+        if host_user.name != params.old_username && host_user.name != new_username {
+            return Err(Problem::new(
+                codes::CONFLICT,
+                "映射的 Linux 用户名与 ovoNAS 用户名不一致，无法自动同步改名",
+            )
+            .with_detail(format!("linux username={}", host_user.name)));
+        }
+        let mut changed = false;
+        let mut current_name = host_user.name.clone();
+        if current_name == params.old_username && new_username != params.old_username {
+            if User::from_name(&new_username)
+                .map_err(|error| {
+                    Problem::new(codes::INTERNAL, "查询宿主机用户失败")
+                        .with_detail(error.to_string())
+                })?
+                .is_some()
+            {
+                return Err(Problem::new(codes::CONFLICT, "目标 Linux 用户名已存在")
+                    .with_detail(new_username.clone()));
+            }
+            exec_account_command(
+                state,
+                "usermod",
+                &["-l".to_owned(), new_username.clone(), current_name.clone()],
+            )
+            .await?;
+            changed = true;
+            let private_group =
+                Group::from_gid(Gid::from_raw(params.old_gid)).map_err(|error| {
+                    Problem::new(codes::INTERNAL, "查询宿主机用户组失败")
+                        .with_detail(error.to_string())
+                })?;
+            if let Some(group) = private_group
+                && group.name == params.old_username
+            {
+                if let Err(error) = exec_account_command(
+                    state,
+                    "groupmod",
+                    &["-n".to_owned(), new_username.clone(), group.name],
+                )
+                .await
+                {
+                    let _ = exec_account_command(
+                        state,
+                        "usermod",
+                        &[
+                            "-l".to_owned(),
+                            params.old_username.clone(),
+                            new_username.clone(),
+                        ],
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
+            current_name = new_username.clone();
+        }
+        if params.new_gid != params.old_gid {
+            let old_group = Group::from_gid(Gid::from_raw(params.old_gid)).map_err(|error| {
+                Problem::new(codes::INTERNAL, "查询宿主机用户组失败").with_detail(error.to_string())
+            })?;
+            let old_private = old_group
+                .as_ref()
+                .is_some_and(|group| group.name == current_name);
+            let target_exists = Group::from_gid(Gid::from_raw(params.new_gid))
+                .map_err(|error| {
+                    Problem::new(codes::INTERNAL, "查询宿主机用户组失败")
+                        .with_detail(error.to_string())
+                })?
+                .is_some();
+            if target_exists {
+                if old_private {
+                    return Err(Problem::new(
+                        codes::CONFLICT,
+                        "目标宿主机 GID 已被其他 Linux 用户组占用",
+                    )
+                    .with_detail(format!("gid={}", params.new_gid)));
+                }
+            } else if old_private {
+                exec_account_command(
+                    state,
+                    "groupmod",
+                    &[
+                        "-g".to_owned(),
+                        params.new_gid.to_string(),
+                        current_name.clone(),
+                    ],
+                )
+                .await?;
+            } else {
+                exec_account_command(
+                    state,
+                    "groupadd",
+                    &[
+                        "-g".to_owned(),
+                        params.new_gid.to_string(),
+                        current_name.clone(),
+                    ],
+                )
+                .await?;
+            }
+            exec_account_command(
+                state,
+                "usermod",
+                &[
+                    "-g".to_owned(),
+                    params.new_gid.to_string(),
+                    current_name.clone(),
+                ],
+            )
+            .await?;
+            changed = true;
+        }
+        if params.new_uid != params.old_uid {
+            if let Some(owner) = User::from_uid(Uid::from_raw(params.new_uid)).map_err(|error| {
+                Problem::new(codes::INTERNAL, "查询宿主机 UID 失败").with_detail(error.to_string())
+            })? && owner.name != current_name
+            {
+                return Err(Problem::new(
+                    codes::CONFLICT,
+                    "目标宿主机 UID 已被其他 Linux 用户占用",
+                )
+                .with_detail(owner.name));
+            }
+            exec_account_command(
+                state,
+                "usermod",
+                &[
+                    "-u".to_owned(),
+                    params.new_uid.to_string(),
+                    current_name.clone(),
+                ],
+            )
+            .await?;
+            changed = true;
+        }
+        Ok::<bool, Problem>(changed)
+    }
+    .await;
+    match result {
+        Ok(changed) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_sync",
+                AuditOutcome::Success,
+                Some(detail),
+            );
+            Ok(RpcResult::LinuxUser(LinuxUserResult {
+                username: new_username,
+                uid: params.new_uid,
+                gid: params.new_gid,
+                changed,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_sync",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code, "user_id": params.user_id })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn linux_user_delete(
+    state: &HelperState,
+    params: LinuxUserDeleteParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    ensure_host_uid_gid(params.uid, params.gid)?;
+    crate::commands::ensure_linux_username(params.username.trim())?;
+    let detail = serde_json::json!({
+        "user_id": params.user_id,
+        "username": params.username,
+        "uid": params.uid,
+    });
+    let result = async {
+        let host_user = User::from_uid(Uid::from_raw(params.uid)).map_err(|error| {
+            Problem::new(codes::INTERNAL, "查询宿主机用户失败").with_detail(error.to_string())
+        })?;
+        let Some(host_user) = host_user else {
+            return Ok(false);
+        };
+        if host_user.name != params.username {
+            return Err(Problem::new(
+                codes::CONFLICT,
+                "映射的 Linux 用户名与 ovoNAS 用户名不一致，拒绝删除宿主机账号",
+            )
+            .with_detail(format!("linux username={}", host_user.name)));
+        }
+        exec_account_command(state, "userdel", std::slice::from_ref(&host_user.name)).await?;
+        if let Ok(Some(group)) = Group::from_gid(Gid::from_raw(params.gid))
+            && group.name == params.username
+        {
+            let _ = exec_account_command(state, "groupdel", std::slice::from_ref(&params.username))
+                .await;
+        }
+        Ok(true)
+    }
+    .await;
+    match result {
+        Ok(changed) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_delete",
+                AuditOutcome::Success,
+                Some(detail),
+            );
+            Ok(RpcResult::LinuxUser(LinuxUserResult {
+                username: params.username,
+                uid: params.uid,
+                gid: params.gid,
+                changed,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_delete",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code, "user_id": params.user_id })),
+            );
+            Err(problem)
+        }
+    }
 }
 
 async fn user_authenticate(

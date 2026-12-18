@@ -18,10 +18,11 @@ use ovonas_common::rpc::{
     CheckDependenciesParams, ConsumeTicketParams, FileIdentity, GetNetworkInfoParams,
     GetServiceStatusParams, GetSystemInfoParams, GetSystemMetricsParams, IdentityListParams,
     IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, LinuxUserDeleteParams,
-    LinuxUserEnsureParams, LinuxUserResult, LinuxUserSyncParams, OperationKind, PingParams, Pong,
-    Request, Response, RpcRequest, RpcResult, StorageAutoMountParams, StorageAutoUnmountParams,
-    StorageBtrfsDeviceAddParams, StorageCreatePoolParams, StorageDestroyPoolParams,
-    StorageImportPoolParams, StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
+    LinuxUserEnsureParams, LinuxUserIdsResult, LinuxUserNextIdsParams, LinuxUserResult,
+    LinuxUserSyncParams, OperationKind, PingParams, Pong, Request, Response, RpcRequest, RpcResult,
+    StorageAutoMountParams, StorageAutoUnmountParams, StorageBtrfsDeviceAddParams,
+    StorageCreatePoolParams, StorageDestroyPoolParams, StorageImportPoolParams,
+    StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
     StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams,
     TicketAccepted, TicketGrant, TicketUse, UserAuthResult, UserAuthenticateParams,
     UserPasswordResult, UserSetPasswordParams, VerifyPasswordParams, operation_digest,
@@ -143,6 +144,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::LinuxUserEnsure(params) => linux_user_ensure(&state, params, request_id).await,
         RpcRequest::LinuxUserSync(params) => linux_user_sync(&state, params, request_id).await,
         RpcRequest::LinuxUserDelete(params) => linux_user_delete(&state, params, request_id).await,
+        RpcRequest::LinuxUserNextIds(params) => {
+            linux_user_next_ids(&state, params, request_id).await
+        }
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
@@ -1039,6 +1043,68 @@ fn ensure_host_uid_gid(uid: u32, gid: u32) -> Result<(), Problem> {
         ));
     }
     Ok(())
+}
+
+async fn linux_user_next_ids(
+    state: &HelperState,
+    params: LinuxUserNextIdsParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    if !(1_000..=60_000).contains(&params.start) {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "UID/GID 查询起点超出允许范围（1000..=60000）",
+        ));
+    }
+    let candidate = async {
+        for id in params.start..=60_000 {
+            let uid_used = User::from_uid(Uid::from_raw(id))
+                .map_err(|error| {
+                    Problem::new(codes::INTERNAL, "查询宿主机 UID 失败")
+                        .with_detail(error.to_string())
+                })?
+                .is_some();
+            if uid_used {
+                continue;
+            }
+            let gid_used = Group::from_gid(Gid::from_raw(id))
+                .map_err(|error| {
+                    Problem::new(codes::INTERNAL, "查询宿主机用户组失败")
+                        .with_detail(error.to_string())
+                })?
+                .is_some();
+            if !gid_used {
+                return Ok(id);
+            }
+        }
+        Err(Problem::new(codes::CONFLICT, "宿主机可用 UID/GID 已耗尽"))
+    }
+    .await;
+    match candidate {
+        Ok(id) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_next_ids",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "uid": id, "gid": id })),
+            );
+            Ok(RpcResult::LinuxUserIds(LinuxUserIdsResult {
+                uid: id,
+                gid: id,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "linux_user_next_ids",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
 }
 
 async fn linux_user_ensure(

@@ -34,7 +34,6 @@ rustix = { version = "1", features = ["thread", "fs"] }
 caps = "0.5"
 base64 = "0.22"
 zeroize = "1"
-argon2 = "0.5"
 
 [dev-dependencies]
 tempfile = "3"

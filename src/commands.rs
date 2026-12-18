@@ -45,6 +45,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "e2fsck",
     "smbcontrol",
     "smbpasswd",
+    "chpasswd",
     "exportfs",
     "docker",
     "sfdisk",
@@ -168,6 +169,7 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "smbcontrol" => validate_smbcontrol(&spec.args),
         "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
+        "chpasswd" => validate_chpasswd(&spec.args),
         "docker" => validate_docker(&spec.args),
         "sfdisk" => validate_sfdisk(spec),
         "ovonas-zerofill" => validate_zerofill(&spec.args),
@@ -190,6 +192,29 @@ pub fn validate_commands(steps: &[CommandSpec]) -> Result<(), Problem> {
                 step.to_display()
             ))
         })?;
+    }
+    Ok(())
+}
+
+/// 校验宿主机用户名可用于 `chpasswd` 的标准输入（不接受分隔符/控制字符）。
+pub fn ensure_host_username(name: &str) -> Result<(), Problem> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(rejected("宿主机用户名长度不合法"));
+    }
+    if name
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == ':' || ch == '\0')
+    {
+        return Err(rejected("宿主机用户名包含非法字符"));
+    }
+    Ok(())
+}
+
+fn validate_chpasswd(args: &[String]) -> Result<(), Problem> {
+    if !args.is_empty() {
+        return Err(rejected(
+            "chpasswd 不接受任何参数，账号与密码通过 stdin 传入",
+        ));
     }
     Ok(())
 }
@@ -1091,13 +1116,20 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 16);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 17);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),
                 "{program} 不得出现在白名单"
             );
         }
+    }
+
+    #[test]
+    fn chpasswd_only_accepts_empty_arguments() {
+        assert!(validate_chpasswd(&[]).is_ok());
+        assert!(validate_chpasswd(&["-e".into()]).is_err());
+        assert!(validate_chpasswd(&["root:toor".into()]).is_err());
     }
 
     #[test]

@@ -143,6 +143,15 @@ impl IdentityMap {
         self.read().get(&user_id).cloned()
     }
 
+    /// 按 ovoNAS 用户名查询映射（用户名唯一）。
+    #[must_use]
+    pub fn find_by_username(&self, username: &str) -> Option<IdentityEntry> {
+        self.read()
+            .values()
+            .find(|entry| entry.username == username)
+            .cloned()
+    }
+
     /// 是否处于首次映射引导阶段（仅映射文件从未创建时为 true）。
     #[must_use]
     pub fn bootstrap_allowed(&self) -> bool {

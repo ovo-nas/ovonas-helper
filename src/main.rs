@@ -16,7 +16,6 @@ use ovonas_rpc::{PasswordVerifier, TicketSigner};
 use tracing_subscriber::EnvFilter;
 
 use ovonas_helper::audit::AuditLog;
-use ovonas_helper::credentials::CredentialMap;
 use ovonas_helper::identity::IdentityMap;
 use ovonas_helper::nfs::NfsSettings;
 use ovonas_helper::service::{HelperState, dispatch};
@@ -70,8 +69,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let audit = AuditLog::new(config.logging.audit_log.clone());
     let identity = IdentityMap::load(config.helper.identity_map.clone())?;
-    let credentials =
-        CredentialMap::load(config.helper.identity_map.with_file_name("credentials.map"))?;
     let state = Arc::new(HelperState::with_system(
         build_verifier(&config),
         tickets,
@@ -83,7 +80,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
         ),
         identity,
-        credentials,
         SmbSettings {
             config_dir: config.shares.smb_config_dir.clone(),
             include_file: config.shares.smb_include_file.clone(),

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
+use nix::unistd::{Uid, User};
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::{PoolId, RequestId};
@@ -22,18 +23,20 @@ use ovonas_common::rpc::{
     StorageDestroyPoolParams, StorageImportPoolParams, StorageListDevicesParams,
     StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
     StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse,
-    UserCredentialPutParams, UserCredentialResult, VerifyPasswordParams, operation_digest,
-    storage_btrfs_device_add_plan, storage_partition_plan, storage_partition_target,
-    storage_pool_action_digest, storage_pool_action_plan, storage_pool_destroy_digest,
-    storage_pool_destroy_plan, storage_pool_id_target, storage_pool_target, storage_wipe_digest,
-    storage_wipe_plan, user_identity_digest,
+    UserAuthResult, UserAuthenticateParams, UserPasswordResult, UserSetPasswordParams,
+    VerifyPasswordParams, operation_digest, storage_btrfs_device_add_plan, storage_partition_plan,
+    storage_partition_target, storage_pool_action_digest, storage_pool_action_plan,
+    storage_pool_destroy_digest, storage_pool_destroy_plan, storage_pool_id_target,
+    storage_pool_target, storage_wipe_digest, storage_wipe_plan, user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
+use ovonas_storage::CommandSpec;
 use ovonas_storage::host::{HostFs, RealHost};
 use ovonas_storage::pool::{
     CreatePoolPlan, DestroyPoolPlan, ImportPoolPlan, MountPlan, PartitionPlan, ScrubPlan,
     UnmountPlan, WipePlan,
 };
+use zeroize::Zeroize;
 
 use crate::audit::AuditLog;
 use crate::commands::{CommandExecutor, RealExecutor, validate_commands};
@@ -61,8 +64,6 @@ pub struct HelperState {
     pub host: Arc<dyn HostFs + Send + Sync>,
     /// 文件传输会话（上传/下载分块）。
     pub files: Arc<FileSessions>,
-    /// ovoNAS 账号 Argon2 凭据（二次认证统一校验）。
-    pub credentials: Arc<crate::credentials::CredentialMap>,
     /// Helper 自己持有的 user_id → 宿主机 UID/GID 映射。
     pub identity: Arc<IdentityMap>,
     /// Samba include 文件参数。
@@ -83,7 +84,6 @@ impl HelperState {
         audit: AuditLog,
         throttle: AuthThrottle,
         identity: IdentityMap,
-        credentials: crate::credentials::CredentialMap,
         smb: SmbSettings,
         nfs: NfsSettings,
         config_path: std::path::PathBuf,
@@ -98,7 +98,6 @@ impl HelperState {
             host: Arc::new(RealHost::new()),
             files: Arc::new(FileSessions::default()),
             identity: Arc::new(identity),
-            credentials: Arc::new(credentials),
             smb,
             nfs,
             config_path,
@@ -138,7 +137,8 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::IdentityPut(params) => identity_put(&state, params, request_id),
         RpcRequest::IdentityRemove(params) => identity_remove(&state, params, request_id),
         RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
-        RpcRequest::UserCredentialPut(params) => user_credential_put(&state, params, request_id),
+        RpcRequest::UserAuthenticate(params) => user_authenticate(&state, params, request_id).await,
+        RpcRequest::UserSetPassword(params) => user_set_password(&state, params, request_id).await,
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
@@ -976,11 +976,7 @@ fn identity_remove(
     params: IdentityRemoveParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
-    match state
-        .identity
-        .remove(params.user_id)
-        .and_then(|()| state.credentials.remove_user(params.user_id))
-    {
+    match state.identity.remove(params.user_id) {
         Ok(()) => {
             audit_rpc(
                 state,
@@ -1013,40 +1009,173 @@ fn identity_list(
     )))
 }
 
-fn user_credential_put(
+async fn user_authenticate(
     state: &HelperState,
-    params: UserCredentialPutParams,
+    params: UserAuthenticateParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
-    let detail = serde_json::json!({
-        "user_id": params.user_id,
-        "username": params.username,
-    });
-    match state.credentials.put(params) {
-        Ok(result) => {
+    let username = params.username.trim().to_owned();
+    let Some(entry) = state.identity.find_by_username(&username) else {
+        audit_rpc(
+            state,
+            request_id,
+            "user_authenticate",
+            AuditOutcome::Denied,
+            Some(serde_json::json!({ "reason": "identity_unmapped" })),
+        );
+        return Err(Problem::new(codes::UNAUTHENTICATED, "用户名或密码错误"));
+    };
+    let host_username = match User::from_uid(Uid::from_raw(entry.uid)) {
+        Ok(Some(user)) => user.name,
+        Ok(None) => {
             audit_rpc(
                 state,
                 request_id,
-                "user_credential_put",
-                AuditOutcome::Success,
-                Some(detail),
+                "user_authenticate",
+                AuditOutcome::Denied,
+                Some(
+                    serde_json::json!({ "user_id": entry.user_id, "reason": "host_user_missing" }),
+                ),
             );
-            Ok(RpcResult::Credential(UserCredentialResult {
-                user_id: result.user_id,
-                username: result.username,
+            return Err(Problem::new(codes::UNAUTHENTICATED, "用户名或密码错误"));
+        }
+        Err(error) => {
+            return Err(
+                Problem::new(codes::INTERNAL, "解析宿主机用户失败").with_detail(error.to_string())
+            );
+        }
+    };
+    let verifier = Arc::clone(&state.verifier);
+    let pam_user = host_username.clone();
+    let verification =
+        tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &params.password))
+            .await
+            .unwrap_or_else(|error| {
+                Err(VerifyError::Internal(format!("密码校验任务异常：{error}")))
+            });
+    match verification {
+        Ok(()) => {
+            audit_rpc(
+                state,
+                request_id,
+                "user_authenticate",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": entry.user_id,
+                    "uid": entry.uid,
+                    "host_username": host_username,
+                })),
+            );
+            Ok(RpcResult::UserAuthenticated(UserAuthResult {
+                user_id: entry.user_id,
+                uid: entry.uid,
+                gid: entry.gid,
+                username: entry.username,
+                host_username,
             }))
         }
-        Err(problem) => {
+        Err(VerifyError::Rejected | VerifyError::Locked) => {
             audit_rpc(
                 state,
                 request_id,
-                "user_credential_put",
-                AuditOutcome::Failure,
-                Some(serde_json::json!({ "code": problem.code })),
+                "user_authenticate",
+                AuditOutcome::Denied,
+                Some(serde_json::json!({ "user_id": entry.user_id, "reason": "rejected" })),
             );
-            Err(problem)
+            Err(Problem::new(codes::UNAUTHENTICATED, "用户名或密码错误"))
+        }
+        Err(VerifyError::Unavailable) => {
+            audit_rpc(
+                state,
+                request_id,
+                "user_authenticate",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "user_id": entry.user_id, "code": codes::UNAVAILABLE })),
+            );
+            Err(Problem::new(codes::UNAVAILABLE, "宿主认证服务不可用"))
+        }
+        Err(VerifyError::Internal(detail)) => {
+            audit_rpc(
+                state,
+                request_id,
+                "user_authenticate",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "user_id": entry.user_id, "code": codes::INTERNAL })),
+            );
+            Err(Problem::new(codes::INTERNAL, "宿主认证失败").with_detail(detail))
         }
     }
+}
+
+async fn user_set_password(
+    state: &HelperState,
+    params: UserSetPasswordParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let entry = state.identity.get(params.user_id)?;
+    let host_username = User::from_uid(Uid::from_raw(entry.uid))
+        .map_err(|error| {
+            Problem::new(codes::INTERNAL, "解析宿主机用户失败").with_detail(error.to_string())
+        })?
+        .map(|user| user.name)
+        .ok_or_else(|| {
+            Problem::new(codes::VALIDATION, "宿主机不存在该 UID 对应的用户")
+                .with_detail(format!("uid={}", entry.uid))
+        })?;
+    if crate::commands::ensure_host_username(&host_username).is_err() {
+        return Err(Problem::new(codes::VALIDATION, "宿主机用户名不合法"));
+    }
+    let secret = params.password.expose();
+    if secret.contains(['\n', '\r', '\0']) {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "密码不能包含换行或 NUL 字符",
+        ));
+    }
+    let mut input = format!("{host_username}:{secret}\n").into_bytes();
+    let output = state
+        .executor
+        .run_with_stdin(
+            &CommandSpec::new("chpasswd"),
+            &input,
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+    Zeroize::zeroize(&mut input);
+    if !output.success {
+        audit_rpc(
+            state,
+            request_id,
+            "user_set_password",
+            AuditOutcome::Failure,
+            Some(serde_json::json!({
+                "user_id": entry.user_id,
+                "uid": entry.uid,
+                "host_username": host_username,
+                "code": codes::INTERNAL,
+            })),
+        );
+        return Err(
+            Problem::new(codes::INTERNAL, "修改宿主机 Linux 账号密码失败")
+                .with_detail(output.stderr.trim().to_owned()),
+        );
+    }
+    audit_rpc(
+        state,
+        request_id,
+        "user_set_password",
+        AuditOutcome::Success,
+        Some(serde_json::json!({
+            "user_id": entry.user_id,
+            "uid": entry.uid,
+            "host_username": host_username,
+        })),
+    );
+    Ok(RpcResult::UserPasswordChanged(UserPasswordResult {
+        user_id: entry.user_id,
+        username: entry.username,
+        host_username,
+    }))
 }
 
 /// 分发层封装：映射校验失败时写审计并直接返回 denied 响应。
@@ -1277,28 +1406,21 @@ async fn verify_password(
         state.audit.record(&event);
     };
 
-    // 优先使用与 Web 登录统一的 ovoNAS 账号凭据（Helper 独立校验 Argon2 哈希）；
-    // 旧安装尚未同步凭据时回退到 PAM service。密码随闭包移动并零化。
-    let verification = if let Some(hash) = state.credentials.hash_for(&admin_user) {
-        tokio::task::spawn_blocking(move || {
-            match crate::credentials::verify_hash(&password, &hash) {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(VerifyError::Rejected),
-                Err(problem) => Err(VerifyError::Internal(problem.message)),
-            }
-        })
-        .await
-        .unwrap_or_else(|error| Err(VerifyError::Internal(format!("密码校验任务异常：{error}"))))
-    } else {
-        // PAM 可能阻塞（pam_unix 会 fork unix_chkpwd），放到阻塞线程池，避免卡住 acceptor。
-        let verifier = Arc::clone(&state.verifier);
-        let pam_user = admin_user.clone();
-        tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
-            .await
-            .unwrap_or_else(|error| {
-                Err(VerifyError::Internal(format!("密码校验任务异常：{error}")))
-            })
+    // 二次认证与 Web 登录统一使用映射的宿主机 Linux 账号密码（PAM）。
+    // 映射不存在（兼容旧/测试调用）时回退到 admin_user 原样作为 PAM 用户名。
+    let pam_user = match state.identity.find_by_username(admin_user.trim()) {
+        Some(entry) => match User::from_uid(Uid::from_raw(entry.uid)) {
+            Ok(Some(user)) => user.name,
+            _ => admin_user.clone(),
+        },
+        None => admin_user.clone(),
     };
+    // PAM 可能阻塞（pam_unix 会 fork unix_chkpwd），放到阻塞线程池，避免卡住 acceptor。
+    // 密码随闭包移动，任务结束即被 `SecretString::drop` 零化。
+    let verifier = Arc::clone(&state.verifier);
+    let verification = tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
+        .await
+        .unwrap_or_else(|error| Err(VerifyError::Internal(format!("密码校验任务异常：{error}"))));
 
     match verification {
         Ok(()) => {

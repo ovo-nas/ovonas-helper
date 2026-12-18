@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ovonas_common::error::codes;
 use ovonas_common::rpc::{
-    OperationKind, Request, RpcRequest, RpcResult, StorageCreatePoolParams,
+    OperationKind, Request, RpcRequest, RpcResult, StorageAutoMountParams, StorageCreatePoolParams,
     StorageDestroyPoolParams, StorageDeviceId, StorageFilesystem, StorageImportPoolParams,
     StorageListDevicesParams, StorageMountParams, StoragePartitionDiskParams, StorageScrubParams,
     StorageUnmountParams, StorageWipeDeviceParams, TicketUse, operation_digest,
@@ -1182,4 +1182,47 @@ async fn partition_disk_runs_sfdisk_with_gpt_script() {
         harness.commands(),
         vec!["sfdisk --wipe always --wipe-partitions always /dev/disk/by-id/ata-DATA1".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn auto_mount_is_ticketless_but_validates_uuid_and_is_idempotent() {
+    let harness = harness_with(fixture(), vec![CommandOutput::success()]);
+    let pool_id = "22222222-2222-3333-4444-555555555555";
+    let params = StorageAutoMountParams {
+        pool_id: pool_id.to_owned(),
+        pool_name: "old".to_owned(),
+        filesystem: StorageFilesystem::Ext4,
+        fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        mount_path: "/mnt/old".to_owned(),
+        devices: vec![id("ata-OLD")],
+    };
+    assert!(
+        harness
+            .send(Request::new(RpcRequest::StorageAutoMount(params.clone())))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        harness.commands(),
+        vec!["mount -t ext4 -o noatime UUID=11111111-2222-3333-4444-555555555555 /mnt/old"]
+    );
+    assert!(harness.audit().contains("auto_mount"));
+
+    // 已经挂载同一文件系统时幂等成功，不再执行 mount。
+    let host = fixture().file(
+        "proc/self/mountinfo",
+        "\
+30 20 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+31 30 259:3 / /boot rw,relatime shared:2 - ext4 /dev/nvme0n1p1 rw
+32 30 8:49 / /mnt/old rw,relatime shared:3 - ext4 /dev/sdc rw
+",
+    );
+    let harness = harness_with(host, Vec::new());
+    assert!(
+        harness
+            .send(Request::new(RpcRequest::StorageAutoMount(params)))
+            .await
+            .is_ok()
+    );
+    assert!(harness.commands().is_empty());
 }

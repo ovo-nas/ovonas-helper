@@ -403,11 +403,16 @@ pub struct SkipRules {
     pub missing_devices: BTreeSet<String>,
     /// 当前未挂载时跳过 `umount`（销毁一个已经卸载的池）。
     pub skip_unmount: bool,
+    /// 当前已经挂载且 UUID 匹配时跳过 `mount`（自动挂载幂等）。
+    pub skip_mount: bool,
 }
 
 impl SkipRules {
     fn should_skip(&self, step: &CommandSpec) -> bool {
         if self.skip_unmount && step.program == "umount" {
+            return true;
+        }
+        if self.skip_mount && step.program == "mount" {
             return true;
         }
         step.args

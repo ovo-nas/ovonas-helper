@@ -22,10 +22,11 @@ use ovonas_common::rpc::{
     StorageDestroyPoolParams, StorageImportPoolParams, StorageListDevicesParams,
     StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
     StorageUnmountParams, StorageWipeDeviceParams, TicketAccepted, TicketGrant, TicketUse,
-    VerifyPasswordParams, operation_digest, storage_btrfs_device_add_plan, storage_partition_plan,
-    storage_partition_target, storage_pool_action_digest, storage_pool_action_plan,
-    storage_pool_destroy_digest, storage_pool_destroy_plan, storage_pool_id_target,
-    storage_pool_target, storage_wipe_digest, storage_wipe_plan, user_identity_digest,
+    UserCredentialPutParams, UserCredentialResult, VerifyPasswordParams, operation_digest,
+    storage_btrfs_device_add_plan, storage_partition_plan, storage_partition_target,
+    storage_pool_action_digest, storage_pool_action_plan, storage_pool_destroy_digest,
+    storage_pool_destroy_plan, storage_pool_id_target, storage_pool_target, storage_wipe_digest,
+    storage_wipe_plan, user_identity_digest,
 };
 use ovonas_rpc::{PasswordVerifier, TicketSigner, VerifyError};
 use ovonas_storage::host::{HostFs, RealHost};
@@ -60,6 +61,8 @@ pub struct HelperState {
     pub host: Arc<dyn HostFs + Send + Sync>,
     /// 文件传输会话（上传/下载分块）。
     pub files: Arc<FileSessions>,
+    /// ovoNAS 账号 Argon2 凭据（二次认证统一校验）。
+    pub credentials: Arc<crate::credentials::CredentialMap>,
     /// Helper 自己持有的 user_id → 宿主机 UID/GID 映射。
     pub identity: Arc<IdentityMap>,
     /// Samba include 文件参数。
@@ -80,6 +83,7 @@ impl HelperState {
         audit: AuditLog,
         throttle: AuthThrottle,
         identity: IdentityMap,
+        credentials: crate::credentials::CredentialMap,
         smb: SmbSettings,
         nfs: NfsSettings,
         config_path: std::path::PathBuf,
@@ -94,6 +98,7 @@ impl HelperState {
             host: Arc::new(RealHost::new()),
             files: Arc::new(FileSessions::default()),
             identity: Arc::new(identity),
+            credentials: Arc::new(credentials),
             smb,
             nfs,
             config_path,
@@ -133,6 +138,7 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::IdentityPut(params) => identity_put(&state, params, request_id),
         RpcRequest::IdentityRemove(params) => identity_remove(&state, params, request_id),
         RpcRequest::IdentityList(params) => identity_list(&state, params, request_id),
+        RpcRequest::UserCredentialPut(params) => user_credential_put(&state, params, request_id),
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
@@ -970,7 +976,11 @@ fn identity_remove(
     params: IdentityRemoveParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
-    match state.identity.remove(params.user_id) {
+    match state
+        .identity
+        .remove(params.user_id)
+        .and_then(|()| state.credentials.remove_user(params.user_id))
+    {
         Ok(()) => {
             audit_rpc(
                 state,
@@ -1001,6 +1011,42 @@ fn identity_list(
     Ok(RpcResult::Identity(IdentityOperationResult::Listing(
         entries,
     )))
+}
+
+fn user_credential_put(
+    state: &HelperState,
+    params: UserCredentialPutParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let detail = serde_json::json!({
+        "user_id": params.user_id,
+        "username": params.username,
+    });
+    match state.credentials.put(params) {
+        Ok(result) => {
+            audit_rpc(
+                state,
+                request_id,
+                "user_credential_put",
+                AuditOutcome::Success,
+                Some(detail),
+            );
+            Ok(RpcResult::Credential(UserCredentialResult {
+                user_id: result.user_id,
+                username: result.username,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "user_credential_put",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
 }
 
 /// 分发层封装：映射校验失败时写审计并直接返回 denied 响应。
@@ -1231,13 +1277,28 @@ async fn verify_password(
         state.audit.record(&event);
     };
 
-    // PAM 可能阻塞（pam_unix 会 fork unix_chkpwd），放到阻塞线程池，避免卡住 acceptor。
-    // 密码随闭包移动，任务结束即被 `SecretString::drop` 零化。
-    let verifier = Arc::clone(&state.verifier);
-    let pam_user = admin_user.clone();
-    let verification = tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
+    // 优先使用与 Web 登录统一的 ovoNAS 账号凭据（Helper 独立校验 Argon2 哈希）；
+    // 旧安装尚未同步凭据时回退到 PAM service。密码随闭包移动并零化。
+    let verification = if let Some(hash) = state.credentials.hash_for(&admin_user) {
+        tokio::task::spawn_blocking(move || {
+            match crate::credentials::verify_hash(&password, &hash) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(VerifyError::Rejected),
+                Err(problem) => Err(VerifyError::Internal(problem.message)),
+            }
+        })
         .await
-        .unwrap_or_else(|error| Err(VerifyError::Internal(format!("密码校验任务异常：{error}"))));
+        .unwrap_or_else(|error| Err(VerifyError::Internal(format!("密码校验任务异常：{error}"))))
+    } else {
+        // PAM 可能阻塞（pam_unix 会 fork unix_chkpwd），放到阻塞线程池，避免卡住 acceptor。
+        let verifier = Arc::clone(&state.verifier);
+        let pam_user = admin_user.clone();
+        tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
+            .await
+            .unwrap_or_else(|error| {
+                Err(VerifyError::Internal(format!("密码校验任务异常：{error}")))
+            })
+    };
 
     match verification {
         Ok(()) => {

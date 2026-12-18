@@ -8,7 +8,8 @@ use std::time::Instant;
 use ovonas_common::error::codes;
 use ovonas_common::rpc::{
     ConsumeTicketParams, IdentityEntry, IdentityPutParams, OperationKind, PingParams, Request,
-    RpcRequest, RpcResult, TicketUse, VerifyPasswordParams, user_identity_digest,
+    RpcRequest, RpcResult, TicketUse, UserCredentialPutParams, VerifyPasswordParams,
+    user_identity_digest,
 };
 use ovonas_common::secret::SecretString;
 use ovonas_helper::audit::AuditLog;
@@ -26,6 +27,7 @@ fn state(dir: &std::path::Path) -> Arc<HelperState> {
         host: Arc::new(ovonas_storage::host::RealHost::new()),
         files: Arc::new(ovonas_helper::files::FileSessions::default()),
         identity: Arc::new(ovonas_helper::identity::IdentityMap::in_memory()),
+        credentials: Arc::new(ovonas_helper::credentials::CredentialMap::in_memory()),
         smb: ovonas_helper::smb::SmbSettings::default(),
         nfs: ovonas_helper::nfs::NfsSettings::default(),
         config_path: dir.join("config.toml"),
@@ -150,6 +152,7 @@ fn locked_state_with(max_failures: u32, dir: &std::path::Path) -> Arc<HelperStat
         host: Arc::new(ovonas_storage::host::RealHost::new()),
         files: Arc::new(ovonas_helper::files::FileSessions::default()),
         identity: Arc::new(ovonas_helper::identity::IdentityMap::in_memory()),
+        credentials: Arc::new(ovonas_helper::credentials::CredentialMap::in_memory()),
         smb: ovonas_helper::smb::SmbSettings::default(),
         nfs: ovonas_helper::nfs::NfsSettings::default(),
         config_path: dir.join("config.toml"),
@@ -350,4 +353,60 @@ async fn identity_put_requires_ticket_bound_to_uid_gid() {
         .await;
         assert!(matches!(forged.result, RpcResult::Denied(_)));
     }
+}
+
+#[tokio::test]
+async fn reauth_prefers_unified_ovo_credential_over_pam() {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let params = Params::new(4_096, 1, 1, None).unwrap();
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
+    let hash = argon
+        .hash_password(b"unified-password-1", &salt)
+        .unwrap()
+        .to_string();
+
+    let put = Request::new(RpcRequest::UserCredentialPut(UserCredentialPutParams {
+        user_id: 7,
+        username: "alice".to_owned(),
+        password_hash: hash,
+    }));
+    match dispatch(state.clone(), put).await.into_result().unwrap() {
+        RpcResult::Credential(result) => assert_eq!(result.username, "alice"),
+        other => panic!("期望 Credential，实际 {other:?}"),
+    }
+
+    let attempt = |password: &str| {
+        Request::new(RpcRequest::VerifyPassword(VerifyPasswordParams {
+            admin_user: "alice".to_owned(),
+            password: SecretString::new(password),
+            op: OperationKind::DiskWipe,
+            target: "/dev/disk/by-id/ata-x".to_owned(),
+            operation_digest: "digest".to_owned(),
+        }))
+    };
+
+    // 即使 PAM verifier 始终拒绝，统一 ovoNAS 密码也能签发一次性票据。
+    match dispatch(state.clone(), attempt("unified-password-1"))
+        .await
+        .into_result()
+        .unwrap()
+    {
+        RpcResult::Reauth(grant) => assert_eq!(grant.op, OperationKind::DiskWipe),
+        other => panic!("期望 Reauth，实际 {other:?}"),
+    }
+    match dispatch(state, attempt("wrong-password-1"))
+        .await
+        .into_result()
+    {
+        Err(problem) => assert_eq!(problem.code, codes::REAUTH_FAILED),
+        Ok(other) => panic!("期望拒绝，实际 {other:?}"),
+    }
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(!audit.contains("unified-password-1"));
+    assert!(!audit.contains("wrong-password-1"));
 }

@@ -1226,3 +1226,76 @@ async fn auto_mount_is_ticketless_but_validates_uuid_and_is_idempotent() {
     );
     assert!(harness.commands().is_empty());
 }
+
+#[tokio::test]
+async fn destroy_allows_pool_mounted_at_its_own_mount_path() {
+    let host = fixture().file(
+        "proc/self/mountinfo",
+        "\
+30 20 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+31 30 259:3 / /boot rw,relatime shared:2 - ext4 /dev/nvme0n1p1 rw
+32 30 8:49 / /mnt/old rw,relatime shared:3 - ext4 /dev/sdc rw
+",
+    );
+    let harness = harness_with(
+        host,
+        vec![CommandOutput::success(), CommandOutput::success()],
+    );
+    let pool_id = "22222222-2222-3333-4444-555555555555";
+    let name = "old";
+    let digest = storage_pool_destroy_digest(pool_id, name);
+    let params = StorageDestroyPoolParams {
+        ticket: harness.ticket(OperationKind::StoragePoolDestroy, pool_id, &digest),
+        pool_id: pool_id.to_owned(),
+        name: name.to_owned(),
+        filesystem: StorageFilesystem::Ext4,
+        fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        devices: vec![id("ata-OLD")],
+        mount_path: "/mnt/old".to_owned(),
+    };
+    let result = harness
+        .send(Request::new(RpcRequest::StorageDestroyPool(params)))
+        .await
+        .expect("已挂载在池自身挂载点的销毁应成功");
+    let RpcResult::StorageOperation(outcome) = result else {
+        panic!("期望 StorageOperation");
+    };
+    assert_eq!(outcome.steps.len(), 2);
+    assert_eq!(outcome.steps[0].status, "success");
+    assert_eq!(outcome.steps[1].status, "success");
+    assert_eq!(
+        harness.commands(),
+        vec!["umount /mnt/old", "wipefs -a /dev/disk/by-id/ata-OLD"]
+    );
+}
+
+#[tokio::test]
+async fn destroy_rejects_member_mounted_at_another_mount_path() {
+    let host = fixture().file(
+        "proc/self/mountinfo",
+        "\
+30 20 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+31 30 259:3 / /boot rw,relatime shared:2 - ext4 /dev/nvme0n1p1 rw
+32 30 8:49 / /mnt/other rw,relatime shared:3 - ext4 /dev/sdc rw
+",
+    );
+    let harness = harness_with(host, vec![]);
+    let pool_id = "22222222-2222-3333-4444-555555555555";
+    let name = "old";
+    let digest = storage_pool_destroy_digest(pool_id, name);
+    let params = StorageDestroyPoolParams {
+        ticket: harness.ticket(OperationKind::StoragePoolDestroy, pool_id, &digest),
+        pool_id: pool_id.to_owned(),
+        name: name.to_owned(),
+        filesystem: StorageFilesystem::Ext4,
+        fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        devices: vec![id("ata-OLD")],
+        mount_path: "/mnt/old".to_owned(),
+    };
+    let problem = expect_denied(
+        harness
+            .send(Request::new(RpcRequest::StorageDestroyPool(params)))
+            .await,
+    );
+    assert_eq!(problem.code, codes::STORAGE_DEVICE_BUSY);
+}

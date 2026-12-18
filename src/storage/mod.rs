@@ -195,6 +195,40 @@ pub fn ensure_destructive_target<'a>(
     host: &dyn HostFs,
     target: &StableDeviceId,
 ) -> Result<&'a BlockDevice, Problem> {
+    ensure_destructive_target_inner(scan, host, target, None)
+}
+
+/// 与 [`ensure_destructive_target`] 相同，但允许设备仅挂载在指定的待卸载挂载点
+/// （用于“卸载+擦除”的销毁计划：计划里已经校验该挂载点 UUID 并会先执行 umount）。
+pub fn ensure_destructive_target_for_unmount<'a>(
+    scan: &'a StorageScan,
+    host: &dyn HostFs,
+    target: &StableDeviceId,
+    allowed_mount_path: &str,
+) -> Result<&'a BlockDevice, Problem> {
+    ensure_destructive_target_inner(scan, host, target, Some(allowed_mount_path))
+}
+
+fn find_busy_mount<'a>(
+    scan: &'a StorageScan,
+    host: &dyn HostFs,
+    names: &[&str],
+    allowed_mount_path: Option<&str>,
+) -> Option<&'a MountEntry> {
+    scan.mounts.iter().find(|entry| {
+        entry.is_block_device()
+            && Some(entry.mount_point.as_str()) != allowed_mount_path
+            && safety::normalize_device_name(host, &entry.source)
+                .is_some_and(|name| names.contains(&name.as_str()))
+    })
+}
+
+fn ensure_destructive_target_inner<'a>(
+    scan: &'a StorageScan,
+    host: &dyn HostFs,
+    target: &StableDeviceId,
+    allowed_mount_path: Option<&str>,
+) -> Result<&'a BlockDevice, Problem> {
     let path = target.as_path();
     let device = scan.find_device(host, target).ok_or_else(|| {
         Problem::new(
@@ -226,9 +260,8 @@ pub fn ensure_destructive_target<'a>(
                     .with_detail(part.name.clone()),
             );
         }
-        if let Some(mount) = scan.mounts.iter().find(|entry| {
-            safety::normalize_device_name(host, &entry.source).is_some_and(|name| name == part.name)
-        }) {
+        if let Some(mount) = find_busy_mount(scan, host, &[part.name.as_str()], allowed_mount_path)
+        {
             return Err(
                 Problem::new(codes::STORAGE_DEVICE_BUSY, "分区正在被挂载，请先卸载")
                     .with_detail(format!("{} 挂载于 {}", part.name, mount.mount_point)),
@@ -255,7 +288,14 @@ pub fn ensure_destructive_target<'a>(
                 .with_detail(device_path),
         );
     }
-    if let Some(mount) = scan.mount_of(host, device) {
+    let mut names: Vec<&str> = vec![device.name.as_str()];
+    names.extend(
+        device
+            .partitions
+            .iter()
+            .map(|partition| partition.name.as_str()),
+    );
+    if let Some(mount) = find_busy_mount(scan, host, &names, allowed_mount_path) {
         return Err(Problem::new(
             codes::STORAGE_DEVICE_BUSY,
             "设备（或其分区）正在被挂载，请先卸载",

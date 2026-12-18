@@ -2956,7 +2956,7 @@ async fn destroy_pool(
             if scan.find_device(host, device).is_none() {
                 missing.insert(device.as_path());
             } else {
-                storage::ensure_destructive_target(scan, host, device)?;
+                storage::ensure_destructive_target_for_unmount(scan, host, device, &mount_path)?;
             }
         }
         Ok(SkipRules {

@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
@@ -44,6 +44,8 @@ use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
 const SESSION_IDLE: Duration = Duration::from_secs(10 * 60);
 /// 最多同时存在的传输会话。
 const SESSION_MAX: usize = 64;
+/// 单个用户最多同时占用的传输会话数，防止一人耗尽全局配额。
+const SESSION_PER_USER_MAX: usize = 16;
 /// 默认目录分页大小。
 const DEFAULT_LIMIT: u32 = 1000;
 const MAX_LIMIT: u32 = 5000;
@@ -177,19 +179,44 @@ impl FileSessions {
 
     fn cleanup(table: &mut SessionTable) {
         let now = Instant::now();
-        table
-            .writes
-            .retain(|_, session| now.duration_since(session.last_used) < SESSION_IDLE);
-        table
-            .reads
-            .retain(|_, session| now.duration_since(session.last_used) < SESSION_IDLE);
+        table.writes.retain(|_, session| {
+            let session = session.lock().unwrap_or_else(|p| p.into_inner());
+            now.duration_since(session.last_used) < SESSION_IDLE
+        });
+        table.reads.retain(|_, session| {
+            let session = session.lock().unwrap_or_else(|p| p.into_inner());
+            now.duration_since(session.last_used) < SESSION_IDLE
+        });
     }
 
-    fn can_open(table: &SessionTable) -> Result<(), Problem> {
+    fn can_open(table: &SessionTable, user_id: i64) -> Result<(), Problem> {
         if table.writes.len() + table.reads.len() >= SESSION_MAX {
             return Err(Problem::new(
                 codes::UNAVAILABLE,
                 "文件传输会话过多，请稍后重试",
+            ));
+        }
+        let mine_writes = table
+            .writes
+            .values()
+            .filter(|session| {
+                session
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .identity
+                    .user_id
+                    == user_id
+            })
+            .count();
+        let mine_reads = table
+            .reads
+            .values()
+            .filter(|session| session.lock().unwrap_or_else(|p| p.into_inner()).user_id == user_id)
+            .count();
+        if mine_writes + mine_reads >= SESSION_PER_USER_MAX {
+            return Err(Problem::new(
+                codes::UNAVAILABLE,
+                "当前用户的文件传输会话过多，请关闭部分传输后重试",
             ));
         }
         Ok(())
@@ -198,8 +225,8 @@ impl FileSessions {
 
 #[derive(Default)]
 struct SessionTable {
-    writes: HashMap<String, WriteSession>,
-    reads: HashMap<String, ReadSession>,
+    writes: HashMap<String, Arc<Mutex<WriteSession>>>,
+    reads: HashMap<String, Arc<Mutex<ReadSession>>>,
 }
 
 struct WriteSession {
@@ -236,7 +263,12 @@ impl Drop for WriteSession {
 struct ReadSession {
     file: File,
     size: u64,
+    user_id: i64,
     last_used: Instant,
+}
+
+fn session_mismatch() -> Problem {
+    Problem::new(codes::FILE_NOT_FOUND, "文件传输会话不存在或已过期")
 }
 
 /// 以目标用户身份执行文件操作；Drop 时恢复。
@@ -285,16 +317,16 @@ impl CredentialGuard {
         }
 
         let previous_groups = getgroups().map_err(|error| map_nix(error, "读取附加组"))?;
-        let mut group_ids: Vec<u32> = identity.groups.clone();
-        // 宿主机 NSS 才是文件权限的真相：优先按 uid 解析真实附加组，
-        // 再并上 Core 传来的映射（后者可能包含 ovoNAS 内部组）。
-        if let Ok(Some(user)) = User::from_uid(Uid::from_raw(identity.uid)) {
-            if let Ok(name) = CString::new(user.name.clone()) {
-                if let Ok(host_groups) = getgrouplist(&name, Gid::from_raw(identity.gid)) {
-                    group_ids.extend(host_groups.into_iter().map(|gid| gid.as_raw()));
-                }
-            }
+        // 宿主机 NSS 才是文件权限的唯一真相：只按映射 UID 解析真实附加组，
+        // 不采用 Core 传来的 ovoNAS 逻辑组，避免 Core/DB 伪造高权限 GID 提权。
+        let mut group_ids: Vec<u32> = Vec::new();
+        if let Ok(Some(user)) = User::from_uid(Uid::from_raw(identity.uid))
+            && let Ok(name) = CString::new(user.name.clone())
+            && let Ok(host_groups) = getgrouplist(&name, Gid::from_raw(identity.gid))
+        {
+            group_ids.extend(host_groups.into_iter().map(|gid| gid.as_raw()));
         }
+        let _ = &identity.groups;
         let mut groups: Vec<rustix::thread::Gid> = group_ids
             .into_iter()
             .map(rustix::thread::Gid::from_raw)
@@ -515,13 +547,7 @@ fn single_component(name: &str) -> Result<String, Problem> {
 }
 
 fn open_root(mount_path: &str) -> Result<File, Problem> {
-    let fd = nix::fcntl::open(
-        mount_path,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| map_nix(error, "打开存储池根目录"))?;
-    Ok(File::from(fd))
+    crate::paths::open_dir_nofollow(mount_path)
 }
 
 fn open_dir_chain(root: &File, components: &[String]) -> Result<File, Problem> {
@@ -963,23 +989,40 @@ fn validate_trash_name(name: &str) -> Result<String, Problem> {
     Ok(name.to_owned())
 }
 
+const TRASH_META_MAX_BYTES: u64 = 8 * 1024;
+
 fn read_meta(meta_dir: &File, name: &str) -> Result<Option<serde_json::Value>, Problem> {
     use std::io::Read as _;
     let meta_name = format!("{name}.json");
     let fd = match openat(
         meta_dir.as_fd(),
         meta_name.as_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
         Err(nix::Error::ENOENT) => return Ok(None),
         Err(error) => return Err(map_nix(error, "打开回收站元数据")),
     };
+    let file = File::from(fd);
+    let stat =
+        nix::sys::stat::fstat(file.as_fd()).map_err(|error| map_nix(error, "检查回收站元数据"))?;
+    if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "回收站元数据必须是普通文件",
+        ));
+    }
+    if stat.st_size < 0 || u64::try_from(stat.st_size).unwrap_or(u64::MAX) > TRASH_META_MAX_BYTES {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "回收站元数据过大"));
+    }
     let mut text = String::new();
-    File::from(fd)
+    file.take(TRASH_META_MAX_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|error| map_io(error, "读取回收站元数据"))?;
+    if text.len() as u64 > TRASH_META_MAX_BYTES {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "回收站元数据过大"));
+    }
     serde_json::from_str(&text).map(Some).map_err(|error| {
         Problem::new(codes::INTERNAL, "回收站元数据损坏").with_detail(error.to_string())
     })
@@ -1128,6 +1171,7 @@ pub fn trash_restore(params: FileTrashRestoreParams) -> Result<FileOperationResu
     let Some((user_dir, meta_dir)) = dirs else {
         return Err(Problem::new(codes::FILE_NOT_FOUND, "回收站中没有该条目"));
     };
+    let _guard = CredentialGuard::enter(&params.identity)?;
     let meta = read_meta(&meta_dir, &name)?
         .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "回收站条目缺少元数据"))?;
     let original_path = meta
@@ -1144,7 +1188,6 @@ pub fn trash_restore(params: FileTrashRestoreParams) -> Result<FileOperationResu
         return Err(Problem::new(codes::FILE_PATH_INVALID, "不能恢复到池根"));
     }
     ensure_no_leases(&params.mount_path, &original_path)?;
-    let _guard = CredentialGuard::enter(&params.identity)?;
     let (parent, original_name) = open_parent(&root, &components)?;
     if fstatat(
         parent.as_fd(),
@@ -1367,10 +1410,10 @@ pub fn write_open(
 
     let mut table = sessions.lock();
     FileSessions::cleanup(&mut table);
-    FileSessions::can_open(&table)?;
+    FileSessions::can_open(&table, params.identity.user_id)?;
     table.writes.insert(
         session_id.clone(),
-        WriteSession {
+        Arc::new(Mutex::new(WriteSession {
             pool_id: params.pool_id,
             path: params.path,
             parent,
@@ -1384,7 +1427,7 @@ pub fn write_open(
             last_used: Instant::now(),
             finalized: false,
             lease_key: lease.transfer(),
-        },
+        })),
     );
     Ok(FileOperationResult::WriteOpen(FileWriteOpenResult {
         session_id,
@@ -1401,12 +1444,19 @@ pub fn write_chunk(
     if bytes.len() > FILE_CHUNK_MAX as usize {
         return Err(Problem::new(codes::VALIDATION, "文件分块超过上限"));
     }
-    let mut table = sessions.lock();
-    FileSessions::cleanup(&mut table);
-    let session = table
-        .writes
-        .get_mut(&params.session_id)
-        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "上传会话不存在或已过期"))?;
+    let session_arc = {
+        let mut table = sessions.lock();
+        FileSessions::cleanup(&mut table);
+        table
+            .writes
+            .get(&params.session_id)
+            .cloned()
+            .ok_or_else(session_mismatch)?
+    };
+    let mut session = session_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if session.identity.user_id != params.user_id {
+        return Err(session_mismatch());
+    }
     if params.offset != session.written {
         return Err(Problem::new(codes::FILE_CONFLICT, "上传分块 offset 不连续")
             .with_detail(format!("期望 {}，收到 {}", session.written, params.offset)));
@@ -1429,12 +1479,25 @@ pub fn write_close(
     sessions: &FileSessions,
 ) -> Result<FileOperationResult, Problem> {
     let _op = op_guard();
-    let mut table = sessions.lock();
-    FileSessions::cleanup(&mut table);
-    let mut session = table
-        .writes
-        .remove(&params.session_id)
-        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "上传会话不存在或已过期"))?;
+    let session_arc = {
+        let mut table = sessions.lock();
+        FileSessions::cleanup(&mut table);
+        let Some(arc) = table.writes.get(&params.session_id).cloned() else {
+            return Err(session_mismatch());
+        };
+        if arc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .identity
+            .user_id
+            != params.user_id
+        {
+            return Err(session_mismatch());
+        }
+        table.writes.remove(&params.session_id);
+        arc
+    };
+    let mut session = session_arc.lock().unwrap_or_else(|p| p.into_inner());
 
     let _guard = CredentialGuard::enter(&session.identity)?;
     session
@@ -1484,9 +1547,24 @@ pub fn write_abort(
     sessions: &FileSessions,
 ) -> Result<FileOperationResult, Problem> {
     let _op = op_guard();
-    let mut table = sessions.lock();
-    // Drop 会 unlink 临时文件。
-    table.writes.remove(&params.session_id);
+    let removed = {
+        let mut table = sessions.lock();
+        FileSessions::cleanup(&mut table);
+        let Some(arc) = table.writes.get(&params.session_id).cloned() else {
+            return Ok(FileOperationResult::Aborted);
+        };
+        if arc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .identity
+            .user_id
+            != params.user_id
+        {
+            return Err(session_mismatch());
+        }
+        table.writes.remove(&params.session_id)
+    };
+    drop(removed);
     Ok(FileOperationResult::Aborted)
 }
 
@@ -1517,15 +1595,16 @@ pub fn read_open(
 
     let mut table = sessions.lock();
     FileSessions::cleanup(&mut table);
-    FileSessions::can_open(&table)?;
+    FileSessions::can_open(&table, params.identity.user_id)?;
     let session_id = uuid::Uuid::new_v4().to_string();
     table.reads.insert(
         session_id.clone(),
-        ReadSession {
+        Arc::new(Mutex::new(ReadSession {
             file,
             size,
+            user_id: params.identity.user_id,
             last_used: Instant::now(),
-        },
+        })),
     );
     Ok(FileOperationResult::ReadOpen(FileReadOpenResult {
         session_id,
@@ -1544,12 +1623,19 @@ pub fn read_chunk(
     if len == 0 {
         return Err(Problem::new(codes::VALIDATION, "读取长度不能为 0"));
     }
-    let mut table = sessions.lock();
-    FileSessions::cleanup(&mut table);
-    let session = table
-        .reads
-        .get_mut(&params.session_id)
-        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "下载会话不存在或已过期"))?;
+    let session_arc = {
+        let mut table = sessions.lock();
+        FileSessions::cleanup(&mut table);
+        table
+            .reads
+            .get(&params.session_id)
+            .cloned()
+            .ok_or_else(session_mismatch)?
+    };
+    let mut session = session_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if session.user_id != params.user_id {
+        return Err(session_mismatch());
+    }
     if params.offset > session.size {
         return Err(Problem::new(codes::VALIDATION, "读取 offset 超出文件大小"));
     }
@@ -1574,6 +1660,13 @@ pub fn read_close(
     sessions: &FileSessions,
 ) -> Result<FileOperationResult, Problem> {
     let mut table = sessions.lock();
+    FileSessions::cleanup(&mut table);
+    let Some(arc) = table.reads.get(&params.session_id).cloned() else {
+        return Ok(FileOperationResult::Closed);
+    };
+    if arc.lock().unwrap_or_else(|p| p.into_inner()).user_id != params.user_id {
+        return Err(session_mismatch());
+    }
     table.reads.remove(&params.session_id);
     Ok(FileOperationResult::Closed)
 }
@@ -1665,6 +1758,7 @@ mod tests {
             write_chunk(
                 FileWriteChunkParams {
                     session_id: open.session_id.clone(),
+                    user_id: 1,
                     offset,
                     data: encode_file_chunk(text.as_bytes()),
                 },
@@ -1675,6 +1769,7 @@ mod tests {
         write_close(
             FileWriteCloseParams {
                 session_id: open.session_id.clone(),
+                user_id: 1,
             },
             &sessions,
         )
@@ -1714,6 +1809,7 @@ mod tests {
         let chunk = read_chunk(
             FileReadChunkParams {
                 session_id: read_open.session_id.clone(),
+                user_id: 1,
                 offset: 0,
                 len: 64,
             },
@@ -1730,6 +1826,7 @@ mod tests {
         read_close(
             FileReadCloseParams {
                 session_id: read_open.session_id,
+                user_id: 1,
             },
             &sessions,
         )
@@ -1850,6 +1947,7 @@ mod tests {
         write_abort(
             FileWriteAbortParams {
                 session_id: open.session_id,
+                user_id: 1,
             },
             &sessions,
         )
@@ -1926,6 +2024,7 @@ mod tests {
         write_chunk(
             FileWriteChunkParams {
                 session_id: open.session_id.clone(),
+                user_id: 1,
                 offset: 0,
                 data: encode_file_chunk(b"data"),
             },
@@ -1935,6 +2034,7 @@ mod tests {
         write_close(
             FileWriteCloseParams {
                 session_id: open.session_id,
+                user_id: 1,
             },
             &sessions,
         )
@@ -1949,6 +2049,7 @@ mod tests {
         write_abort(
             FileWriteAbortParams {
                 session_id: open.session_id,
+                user_id: 1,
             },
             &sessions,
         )

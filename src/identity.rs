@@ -204,14 +204,16 @@ impl IdentityMap {
         })?;
         let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            use std::os::unix::fs::PermissionsExt;
             let mut file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
+                .mode(0o600)
                 .open(&temp)
                 .map_err(|error| {
                     Problem::new(codes::INTERNAL, "写入用户映射失败").with_detail(error.to_string())
                 })?;
-            use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| {
                     Problem::new(codes::INTERNAL, "设置用户映射权限失败")

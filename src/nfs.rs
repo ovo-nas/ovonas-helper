@@ -163,13 +163,15 @@ fn sanitize_clients(value: &str) -> Result<Vec<String>, Problem> {
     let mut out = Vec::new();
     for token in value.split_whitespace() {
         if token.len() > 64
-            || token.contains(['(', ')', '\n', '\r', '\0', ','])
-            || !token.chars().all(|ch| {
-                ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '-' | '*' | '_')
-            })
+            || token.contains(['(', ')', '\n', '\r', '\0', ',', '*'])
+            || !token
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '-' | '_'))
         {
-            return Err(Problem::new(codes::VALIDATION, "NFS 客户端格式不合法")
-                .with_detail(token.to_owned()));
+            return Err(
+                Problem::new(codes::VALIDATION, "NFS 客户端格式不合法（禁止通配符）")
+                    .with_detail(token.to_owned()),
+            );
         }
         out.push(token.to_owned());
     }

@@ -5,6 +5,7 @@
 //! `CheckDependencies`。高危业务方法（存储、应用、文件）在 P2/P4 追加，
 //! 且必须携带一次性授权。每个方法（包括只读方法）都会写 Helper 侧审计。
 
+use std::os::fd::AsFd;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,9 +21,9 @@ use ovonas_common::rpc::{
     IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, LinuxUserDeleteParams,
     LinuxUserEnsureParams, LinuxUserIdsResult, LinuxUserNextIdsParams, LinuxUserResult,
     LinuxUserSyncParams, OperationKind, PingParams, Pong, Request, Response, RpcRequest, RpcResult,
-    StorageAutoMountParams, StorageAutoUnmountParams, StorageBtrfsDeviceAddParams,
-    StorageCreatePoolParams, StorageDestroyPoolParams, StorageImportPoolParams,
-    StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
+    SetupTokenResult, SetupTokenVerifyParams, StorageAutoMountParams, StorageAutoUnmountParams,
+    StorageBtrfsDeviceAddParams, StorageCreatePoolParams, StorageDestroyPoolParams,
+    StorageImportPoolParams, StorageListDevicesParams, StorageMountParams, StorageOperationOutcome,
     StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams,
     TicketAccepted, TicketGrant, TicketUse, UserAuthResult, UserAuthenticateParams,
     UserPasswordResult, UserSetPasswordParams, VerifyPasswordParams, operation_digest,
@@ -147,6 +148,7 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::LinuxUserNextIds(params) => {
             linux_user_next_ids(&state, params, request_id).await
         }
+        RpcRequest::SetupTokenVerify(params) => setup_token_verify(&state, params, request_id),
         RpcRequest::SmbApply(params) => smb_apply(&state, params, request_id).await,
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
@@ -1045,6 +1047,40 @@ fn ensure_host_uid_gid(uid: u32, gid: u32) -> Result<(), Problem> {
     Ok(())
 }
 
+fn setup_token_verify(
+    state: &HelperState,
+    params: SetupTokenVerifyParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let path = std::path::Path::new(crate::setup_token::DEFAULT_PATH);
+    match crate::setup_token::verify(path, &params.token) {
+        Ok(valid) => {
+            audit_rpc(
+                state,
+                request_id,
+                "setup_token_verify",
+                if valid {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Denied
+                },
+                Some(serde_json::json!({ "valid": valid })),
+            );
+            Ok(RpcResult::SetupToken(SetupTokenResult { valid }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "setup_token_verify",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
 async fn linux_user_next_ids(
     state: &HelperState,
     params: LinuxUserNextIdsParams,
@@ -1121,21 +1157,18 @@ async fn linux_user_ensure(
         "gid": params.gid,
     });
     let result = async {
-        if let Some(existing) = User::from_name(&username).map_err(|error| {
-            Problem::new(codes::INTERNAL, "查询宿主机用户失败").with_detail(error.to_string())
-        })? {
-            if existing.uid.as_raw() == params.uid && existing.gid.as_raw() == params.gid {
-                return Ok(UserAction::Unchanged);
-            }
+        if User::from_name(&username)
+            .map_err(|error| {
+                Problem::new(codes::INTERNAL, "查询宿主机用户失败").with_detail(error.to_string())
+            })?
+            .is_some()
+        {
+            // 禁止通过 ovoNAS 创建去接管宿主机已有账号（重置其密码/主组）。
             return Err(Problem::new(
                 codes::CONFLICT,
-                "宿主机已存在同名 Linux 用户，但 UID/GID 与请求不一致",
+                "宿主机已存在同名 Linux 用户，拒绝接管已有账号",
             )
-            .with_detail(format!(
-                "linux uid={} gid={}",
-                existing.uid.as_raw(),
-                existing.gid.as_raw()
-            )));
+            .with_detail(username.clone()));
         }
         if let Some(owner) = User::from_uid(Uid::from_raw(params.uid)).map_err(|error| {
             Problem::new(codes::INTERNAL, "查询宿主机 UID 失败").with_detail(error.to_string())
@@ -1145,21 +1178,24 @@ async fn linux_user_ensure(
                     .with_detail(owner.name),
             );
         }
-        let mut created_group = false;
-        let group_exists = Group::from_gid(Gid::from_raw(params.gid))
+        if Group::from_gid(Gid::from_raw(params.gid))
             .map_err(|error| {
                 Problem::new(codes::INTERNAL, "查询宿主机用户组失败").with_detail(error.to_string())
             })?
-            .is_some();
-        if !group_exists {
-            exec_account_command(
-                state,
-                "groupadd",
-                &["-g".to_owned(), params.gid.to_string(), username.clone()],
+            .is_some()
+        {
+            return Err(Problem::new(
+                codes::CONFLICT,
+                "宿主机目标 GID 已被已有用户组占用，拒绝复用",
             )
-            .await?;
-            created_group = true;
+            .with_detail(format!("gid={}", params.gid)));
         }
+        exec_account_command(
+            state,
+            "groupadd",
+            &["-g".to_owned(), params.gid.to_string(), username.clone()],
+        )
+        .await?;
         let args = vec![
             "-M".to_owned(),
             "-s".to_owned(),
@@ -1171,10 +1207,7 @@ async fn linux_user_ensure(
             username.clone(),
         ];
         if let Err(error) = exec_account_command(state, "useradd", &args).await {
-            if created_group {
-                let _ =
-                    exec_account_command(state, "groupdel", std::slice::from_ref(&username)).await;
-            }
+            let _ = exec_account_command(state, "groupdel", std::slice::from_ref(&username)).await;
             return Err(error);
         }
         Ok(UserAction::Changed)
@@ -1212,6 +1245,7 @@ async fn linux_user_ensure(
 #[derive(PartialEq, Eq)]
 enum UserAction {
     Changed,
+    #[allow(dead_code)]
     Unchanged,
 }
 
@@ -1481,6 +1515,13 @@ async fn user_authenticate(
 ) -> Result<RpcResult, Problem> {
     let username = params.username.trim().to_owned();
     let Some(entry) = state.identity.find_by_username(&username) else {
+        // 对不存在/未映射用户也执行一次 PAM 校验，降低用户名枚举的时序差异。
+        let verifier = Arc::clone(&state.verifier);
+        let password = params.password;
+        let _ = tokio::task::spawn_blocking(move || {
+            verifier.verify("__ovonas_no_such_user__", &password)
+        })
+        .await;
         audit_rpc(
             state,
             request_id,
@@ -1826,13 +1867,15 @@ async fn verify_password(
         operation_digest,
     } = params;
 
-    if admin_user.trim().is_empty() || target.trim().is_empty() {
+    let admin_key = admin_user.trim().to_owned();
+    if admin_key.is_empty() || target.trim().is_empty() {
         return Err(Problem::new(codes::VALIDATION, "用户名与目标不能为空"));
     }
 
-    // 先查限流：锁定期间不调用 PAM，也不消耗 PAM 侧的重试次数。
+    // 先查限流：锁定期间不调用 PAM，也不消耗 PAM 侧的重试次数；键始终使用
+    // 归一化后的 Core 用户名，避免前后空白制造新的限流桶。
     if let ThrottleDecision::Locked { retry_after } =
-        state.throttle.check(&admin_user, Instant::now())
+        state.throttle.check(&admin_key, Instant::now())
     {
         let problem = Problem::new(
             codes::LOCKED,
@@ -1844,7 +1887,7 @@ async fn verify_password(
         state.audit.record(
             &AuditEvent::new(
                 AuditSource::Helper,
-                Actor::administrator(admin_user, None),
+                Actor::administrator(admin_key, None),
                 format!("{}.reauth", op.as_str()),
             )
             .with_target(target)
@@ -1858,7 +1901,7 @@ async fn verify_password(
     let audit_base = |outcome: AuditOutcome, detail: Option<serde_json::Value>| {
         let mut event = AuditEvent::new(
             AuditSource::Helper,
-            Actor::administrator(admin_user.clone(), None),
+            Actor::administrator(admin_key.clone(), None),
             format!("{}.reauth", op.as_str()),
         )
         .with_target(target.clone())
@@ -1871,25 +1914,56 @@ async fn verify_password(
         state.audit.record(&event);
     };
 
-    // 二次认证与 Web 登录统一使用映射的宿主机 Linux 账号密码（PAM）。
-    // 映射不存在（兼容旧/测试调用）时回退到 admin_user 原样作为 PAM 用户名。
-    let pam_user = match state.identity.find_by_username(admin_user.trim()) {
-        Some(entry) => match User::from_uid(Uid::from_raw(entry.uid)) {
-            Ok(Some(user)) => user.name,
-            _ => admin_user.clone(),
-        },
-        None => admin_user.clone(),
+    // 只允许当前 ovoNAS 用户映射的宿主 Linux 账号：未映射直接 fail-closed，
+    // 绝不把调用方传入的字符串直接当作 PAM 用户名。
+    let Some(entry) = state.identity.find_by_username(&admin_key) else {
+        state.throttle.record_failure(&admin_key, Instant::now());
+        audit_base(
+            AuditOutcome::Denied,
+            Some(serde_json::json!({ "reason": "identity_unmapped" })),
+        );
+        return Err(Problem::new(codes::REAUTH_FAILED, "密码错误"));
     };
+    let host_username = match User::from_uid(Uid::from_raw(entry.uid)) {
+        Ok(Some(user)) => user.name,
+        Ok(None) => {
+            state.throttle.record_failure(&admin_key, Instant::now());
+            audit_base(
+                AuditOutcome::Denied,
+                Some(
+                    serde_json::json!({ "user_id": entry.user_id, "reason": "host_user_missing" }),
+                ),
+            );
+            return Err(Problem::new(codes::REAUTH_FAILED, "密码错误"));
+        }
+        Err(error) => {
+            audit_base(
+                AuditOutcome::Denied,
+                Some(serde_json::json!({
+                    "user_id": entry.user_id,
+                    "reason": "host_user_lookup_failed",
+                    "detail": error.to_string(),
+                })),
+            );
+            return Err(
+                Problem::new(codes::INTERNAL, "解析宿主机用户失败").with_detail(error.to_string())
+            );
+        }
+    };
+
     // PAM 可能阻塞（pam_unix 会 fork unix_chkpwd），放到阻塞线程池，避免卡住 acceptor。
     // 密码随闭包移动，任务结束即被 `SecretString::drop` 零化。
     let verifier = Arc::clone(&state.verifier);
-    let verification = tokio::task::spawn_blocking(move || verifier.verify(&pam_user, &password))
-        .await
-        .unwrap_or_else(|error| Err(VerifyError::Internal(format!("密码校验任务异常：{error}"))));
+    let verification =
+        tokio::task::spawn_blocking(move || verifier.verify(&host_username, &password))
+            .await
+            .unwrap_or_else(|error| {
+                Err(VerifyError::Internal(format!("密码校验任务异常：{error}")))
+            });
 
     match verification {
         Ok(()) => {
-            state.throttle.record_success(&admin_user);
+            state.throttle.record_success(&admin_key);
             let grant = state.tickets.issue(op, target.clone(), operation_digest);
             audit_base(AuditOutcome::Success, None);
             Ok(RpcResult::Reauth(TicketGrant {
@@ -1902,7 +1976,7 @@ async fn verify_password(
         Err(error) => {
             // 只有"密码/账号不对"计入失败；部署错误（PAM 未初始化）不应把用户锁死。
             if matches!(error, VerifyError::Rejected | VerifyError::Locked) {
-                state.throttle.record_failure(&admin_user, Instant::now());
+                state.throttle.record_failure(&admin_key, Instant::now());
             }
             let code = match error {
                 VerifyError::Unavailable => codes::UNAVAILABLE,
@@ -2214,12 +2288,10 @@ fn prepare_mount_point(
 ) -> Result<(), Problem> {
     crate::commands::ensure_safe_mount_point(mount_path)?;
     storage::ensure_mount_point_free(scan, mount_path)?;
-    // 测试进程通常不是 root，跳过真实目录创建；生产 Helper 以 root 运行。
-    if nix::unistd::geteuid().is_root()
-        && let Err(error) = std::fs::create_dir_all(mount_path)
-    {
-        return Err(Problem::new(codes::INTERNAL, "创建挂载点目录失败")
-            .with_detail(format!("{mount_path}: {error}")));
+    // 测试进程通常不是 root，跳过真实目录创建；生产 Helper 以 root 运行，
+    // 从 / 起逐级 openat(O_NOFOLLOW|O_DIRECTORY) 创建，拒绝符号链接组件。
+    if nix::unistd::geteuid().is_root() {
+        crate::paths::ensure_dir_nofollow(mount_path)?;
     }
     let _ = host;
     Ok(())
@@ -2234,16 +2306,23 @@ fn apply_pool_root_owner(mount_path: &str, root_uid: Option<u32>, root_gid: Opti
     if !(1000..=60000).contains(&uid) || !(1000..=60000).contains(&gid) {
         return;
     }
-    if let Err(error) = nix::unistd::chown(
-        std::path::Path::new(mount_path),
+    let dir = match crate::paths::open_dir_nofollow(mount_path) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(mount_path, uid, gid, %error, "安全打开池根目录失败，跳过改属主");
+            return;
+        }
+    };
+    if let Err(error) = nix::unistd::fchown(
+        dir.as_fd(),
         Some(nix::unistd::Uid::from_raw(uid)),
         Some(nix::unistd::Gid::from_raw(gid)),
     ) {
         tracing::warn!(mount_path, uid, gid, %error, "设置池根目录属主失败");
         return;
     }
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Err(error) = std::fs::set_permissions(mount_path, std::fs::Permissions::from_mode(0o750))
+    if let Err(error) =
+        nix::sys::stat::fchmod(dir.as_fd(), nix::sys::stat::Mode::from_bits_truncate(0o750))
     {
         tracing::warn!(mount_path, %error, "设置池根目录权限失败");
     }

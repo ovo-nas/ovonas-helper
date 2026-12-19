@@ -214,13 +214,27 @@ fn find_busy_mount<'a>(
     host: &dyn HostFs,
     names: &[&str],
     allowed_mount_path: Option<&str>,
-) -> Option<&'a MountEntry> {
-    scan.mounts.iter().find(|entry| {
-        entry.is_block_device()
-            && Some(entry.mount_point.as_str()) != allowed_mount_path
-            && safety::normalize_device_name(host, &entry.source)
-                .is_some_and(|name| names.contains(&name.as_str()))
-    })
+) -> Result<Option<&'a MountEntry>, Problem> {
+    for entry in &scan.mounts {
+        if !entry.is_block_device() {
+            continue;
+        }
+        if Some(entry.mount_point.as_str()) == allowed_mount_path {
+            continue;
+        }
+        // 无法解析的块设备挂载源不能当作“未占用”：fail-closed，拒绝破坏性操作。
+        let Some(name) = safety::normalize_device_name(host, &entry.source) else {
+            return Err(Problem::new(
+                codes::STORAGE_DEVICE_BUSY,
+                "存在无法解析的块设备挂载源，无法确认目标设备未占用",
+            )
+            .with_detail(format!("{} -> {}", entry.mount_point, entry.source)));
+        };
+        if names.contains(&name.as_str()) {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
 }
 
 fn ensure_destructive_target_inner<'a>(
@@ -254,13 +268,26 @@ fn ensure_destructive_target_inner<'a>(
         part.stable_id().as_ref() == Some(target) || resolved.as_deref() == Some(part.name.as_str())
     });
     if let Some(part) = partition_target {
+        if device.read_only {
+            return Err(
+                Problem::new(codes::STORAGE_DEVICE_PROTECTED, "分区所属整盘当前是只读的")
+                    .with_detail(device_path),
+            );
+        }
+        if !device.holders.is_empty() {
+            return Err(Problem::new(
+                codes::STORAGE_DEVICE_BUSY,
+                "分区所属整盘被 LVM / LUKS / DM 占用，请先在 ovoNAS 之外处理",
+            )
+            .with_detail(format!("{device_path} holders={:?}", device.holders)));
+        }
         if part.read_only {
             return Err(
                 Problem::new(codes::STORAGE_DEVICE_PROTECTED, "分区当前是只读的")
                     .with_detail(part.name.clone()),
             );
         }
-        if let Some(mount) = find_busy_mount(scan, host, &[part.name.as_str()], allowed_mount_path)
+        if let Some(mount) = find_busy_mount(scan, host, &[part.name.as_str()], allowed_mount_path)?
         {
             return Err(
                 Problem::new(codes::STORAGE_DEVICE_BUSY, "分区正在被挂载，请先卸载")
@@ -273,6 +300,30 @@ fn ensure_destructive_target_inner<'a>(
                 "分区被 LVM / LUKS / DM 占用，请先在 ovoNAS 之外处理",
             )
             .with_detail(format!("{} holders={:?}", part.name, part.holders)));
+        }
+        // 同时检查父盘与其他分区的挂载/占用，避免对盘上其他分区误操作。
+        let mut sibling_names: Vec<&str> = vec![device.name.as_str()];
+        sibling_names.extend(
+            device
+                .partitions
+                .iter()
+                .map(|partition| partition.name.as_str()),
+        );
+        if let Some(mount) = find_busy_mount(scan, host, &sibling_names, allowed_mount_path)? {
+            return Err(Problem::new(
+                codes::STORAGE_DEVICE_BUSY,
+                "同一整盘上的其他分区或整盘正在被挂载",
+            )
+            .with_detail(format!("{} 挂载于 {}", mount.source, mount.mount_point)));
+        }
+        for other in &device.partitions {
+            if other.name != part.name && !other.holders.is_empty() {
+                return Err(Problem::new(
+                    codes::STORAGE_DEVICE_BUSY,
+                    "同一整盘上的其他分区正被占用",
+                )
+                .with_detail(format!("{} holders={:?}", other.name, other.holders)));
+            }
         }
         return Ok(device);
     }
@@ -295,7 +346,7 @@ fn ensure_destructive_target_inner<'a>(
             .iter()
             .map(|partition| partition.name.as_str()),
     );
-    if let Some(mount) = find_busy_mount(scan, host, &names, allowed_mount_path) {
+    if let Some(mount) = find_busy_mount(scan, host, &names, allowed_mount_path)? {
         return Err(Problem::new(
             codes::STORAGE_DEVICE_BUSY,
             "设备（或其分区）正在被挂载，请先卸载",
@@ -351,6 +402,12 @@ pub fn ensure_fs_uuid_present(
     devices: &[StableDeviceId],
     fs_uuid: &str,
 ) -> Result<(), Problem> {
+    if devices.is_empty() {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "校验文件系统 UUID 时设备列表不能为空",
+        ));
+    }
     let link = format!("/dev/disk/by-uuid/{fs_uuid}");
     if !host.exists(&link) {
         return Err(Problem::new(
@@ -359,13 +416,14 @@ pub fn ensure_fs_uuid_present(
         )
         .with_detail(link));
     }
-    if devices.is_empty() {
-        return Ok(());
-    }
     let by_uuid = uuid_by_kernel_name(host);
     for device in devices {
         let Some(found) = scan.find_device(host, device) else {
-            continue;
+            return Err(Problem::new(
+                codes::STORAGE_DEVICE_UNKNOWN,
+                "所选设备不在设备快照中或稳定标识失效",
+            )
+            .with_detail(device.as_path()));
         };
         let mut names = vec![found.name.clone()];
         names.extend(
@@ -374,18 +432,18 @@ pub fn ensure_fs_uuid_present(
                 .iter()
                 .map(|partition| partition.name.clone()),
         );
-        if names
+        if !names
             .iter()
             .any(|name| by_uuid.get(name).is_some_and(|uuid| uuid == fs_uuid))
         {
-            return Ok(());
+            return Err(Problem::new(
+                codes::STORAGE_DEVICE_UNKNOWN,
+                "文件系统 UUID 与所选设备不匹配",
+            )
+            .with_detail(format!("{} != {fs_uuid}", device.as_path())));
         }
     }
-    Err(Problem::new(
-        codes::STORAGE_DEVICE_UNKNOWN,
-        "文件系统 UUID 与所选设备不匹配",
-    )
-    .with_detail(fs_uuid.to_owned()))
+    Ok(())
 }
 
 /// 挂载点当前必须没有被占用。

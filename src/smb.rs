@@ -197,6 +197,13 @@ fn render(settings: &SmbSettings, shares: &[SmbShareSpec]) -> Result<String, Pro
             allowed.sort();
             allowed.dedup();
             out.push_str(&format!("   valid users = {}\n", allowed.join(" ")));
+        } else if share.guest_ok {
+            // 未限制用户且明确允许 guest：只允许 guest 访问。
+            out.push_str("   guest only = yes\n");
+        } else {
+            // 空授权列表默认拒绝所有已认证用户，避免变成“所有 Samba 账号可读”。
+            out.push_str("   valid users = __ovonas_no_access__\n");
+            out.push_str("   invalid users = *\n");
         }
         out.push('\n');
     }
@@ -258,6 +265,8 @@ mod tests {
         assert!(text.contains("[media]"));
         assert!(text.contains("read only = yes"));
         assert!(text.contains("path = /srv/ovonas-data/media"));
+        assert!(text.contains("valid users = __ovonas_no_access__"));
+        assert!(text.contains("invalid users = *"));
     }
 
     #[test]

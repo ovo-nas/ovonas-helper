@@ -19,12 +19,13 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 
 ## RPC 与安全
 
-- 55 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
+- 56 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
 - `SO_PEERCRED` 对端校验，`core_uid=0` fail-closed。
 - 危险存储操作必须携带一次性 HMAC 票据；Helper 独立重建计划并重算摘要后校验消费。
 - 文件 RPC 独立校验 identity 与路径；所有文件操作经 `CredentialGuard` 切换目标 UID/GID，不跟随符号链接。
 - Btrfs 在线扩容 `storage_btrfs_device_add`：校验挂载 UUID/filesystem=btrfs、新设备为干净整盘（非系统盘、无分区、无文件系统签名、未挂载/无 holders），再执行 `btrfs device add`。
 - 命令白名单包含 `chpasswd`（仅空参数）、`useradd`/`usermod`/`userdel`/`groupadd`/`groupmod`/`groupdel`（严格固定参数模板）、`smbpasswd`；不包含包管理器、Shell、任意 git/docker 控制命令。
+- 首次安装令牌：`setup_token_verify` 校验 root 0600 `/var/lib/ovonas/setup-token`。
 - 统一 Linux 密码：`user_authenticate` 解析 ovoNAS 用户名映射的宿主机 Linux 账号并走 PAM 校验密码；`user_set_password` 无参数调用 `chpasswd`（stdin 写入，密码零化）更新映射 Linux 账号；`verify_password` 同样按映射 Linux 账号走 PAM 校验。
 - Linux 用户生命周期：`linux_user_ensure`（`groupadd`/`useradd -M -s /usr/sbin/nologin`）、`linux_user_sync`（`usermod -l/-u/-g`、`groupmod -n/-g`、必要时 `groupadd`）、`linux_user_delete`（`userdel`，私有主组 `groupdel`，保留文件）、`linux_user_next_ids`（查询下一个空闲且 UID=GID 的 ≥10000 值）；命令参数严格固定模板校验。
 - 成员离线自动卸载 RPC `storage_auto_unmount` 为内部无票据操作，但仅做 lazy `umount -l`、路径策略与挂载源校验并写审计。

@@ -68,6 +68,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.storage.pool_root.clone(),
     );
     let audit = AuditLog::new(config.logging.audit_log.clone());
+    let token_path = std::path::Path::new(ovonas_helper::setup_token::DEFAULT_PATH);
+    if let Err(error) = ovonas_helper::setup_token::ensure(token_path) {
+        tracing::warn!(%error, "确保 setup token 失败");
+    }
     let identity = IdentityMap::load(config.helper.identity_map.clone())?;
     let state = Arc::new(HelperState::with_system(
         build_verifier(&config),

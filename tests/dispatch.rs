@@ -61,7 +61,7 @@ async fn reauth_fails_closed_when_verifier_rejects() {
 
     let response = dispatch(state(dir.path()), request).await;
     match response.result {
-        RpcResult::Denied(problem) => assert_eq!(problem.code, codes::UNAVAILABLE),
+        RpcResult::Denied(problem) => assert_eq!(problem.code, codes::REAUTH_FAILED),
         other => panic!("期望 Denied，实际 {other:?}"),
     }
 

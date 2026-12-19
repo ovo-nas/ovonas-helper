@@ -376,6 +376,16 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
                 .collect();
             let target = ovonas_common::rpc::file_purge_batch_target();
             let digest = ovonas_common::rpc::file_purge_batch_digest(&pairs);
+            if let Err(problem) = files::validate_purge_batch(&params) {
+                audit_rpc(
+                    &state,
+                    request_id,
+                    "file_purge_batch",
+                    AuditOutcome::Denied,
+                    Some(serde_json::json!({ "code": problem.code })),
+                );
+                return Response::denied(request_id, problem.with_trace(request_id.to_string()));
+            }
             let detail = serde_json::json!({
                 "items": params.items.len(),
             });

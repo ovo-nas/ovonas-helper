@@ -1299,9 +1299,9 @@ fn remove_live_path(mount_path: &str, identity: &FileIdentity, path: &str) -> Re
     }
     let _op = op_guard();
     ensure_no_leases(mount_path, path)?;
+    let _guard = CredentialGuard::enter(identity)?;
     let root = open_root(mount_path)?;
     let (parent, name) = open_parent(&root, &components)?;
-    let _guard = CredentialGuard::enter(identity)?;
     remove_tree_at(&parent, &name, 0)?;
     Ok(())
 }
@@ -1318,19 +1318,132 @@ pub fn move_cleanup(params: FileMoveCleanupParams) -> Result<FileOperationResult
     Ok(FileOperationResult::Purged)
 }
 
-/// 批量永久删除多个文件/目录（可跨存储池），每项路径各自校验，不跟随符号链接。
-pub fn purge_batch(params: FilePurgeBatchParams) -> Result<FileOperationResult, Problem> {
+/// 批量永久删除前的只读预检：校验路径、是否存在、租约与父子重叠。
+/// 该步骤在 Helper 消费一次性票据之前执行，避免非法请求白耗票据。
+pub fn validate_purge_batch(params: &FilePurgeBatchParams) -> Result<(), Problem> {
     if params.items.is_empty() {
         return Err(Problem::new(codes::VALIDATION, "批量永久删除列表不能为空"));
     }
-    for item in params.items {
-        purge_path(FilePurgeParams {
-            ticket: params.ticket.clone(),
-            pool_id: item.pool_id,
-            mount_path: item.mount_path,
-            path: item.path,
-            identity: params.identity.clone(),
-        })?;
+    let mut by_mount: HashMap<String, Vec<String>> = HashMap::new();
+    let mut normalized_items = Vec::with_capacity(params.items.len());
+    for item in &params.items {
+        validate_mount(&item.mount_path)?;
+        let components = relative_components(&item.path)?;
+        if components.is_empty() {
+            return Err(Problem::new(codes::FILE_PATH_INVALID, "不能永久删除池根"));
+        }
+        let normalized = components.join("/");
+        ensure_no_leases(&item.mount_path, &normalized)?;
+        by_mount
+            .entry(item.mount_path.trim_end_matches('/').to_owned())
+            .or_default()
+            .push(normalized.clone());
+        normalized_items.push((item, normalized));
+    }
+    for paths in by_mount.values_mut() {
+        paths.sort();
+        for pair in paths.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(
+                    Problem::new(codes::CONFLICT, "批量永久删除列表包含重复路径")
+                        .with_detail(pair[0].clone()),
+                );
+            }
+            if pair[1].starts_with(&format!("{}/", pair[0])) {
+                return Err(Problem::new(
+                    codes::FILE_CONFLICT,
+                    "批量永久删除列表不能同时包含父目录及其子项",
+                )
+                .with_detail(format!("{} / {}", pair[0], pair[1])));
+            }
+        }
+    }
+    for (item, normalized) in normalized_items {
+        let _guard = CredentialGuard::enter(&params.identity)?;
+        let root = open_root(&item.mount_path)?;
+        let components: Vec<String> = normalized.split('/').map(str::to_owned).collect();
+        let (parent, name) = open_parent(&root, &components)?;
+        match fstatat(parent.as_fd(), name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => {}
+            Err(nix::Error::ENOENT) => {
+                return Err(
+                    Problem::new(codes::FILE_NOT_FOUND, "待永久删除的目标不存在")
+                        .with_detail(normalized),
+                );
+            }
+            Err(error) => return Err(map_nix(error, "检查待删除目标")),
+        }
+    }
+    Ok(())
+}
+
+struct StagedPurge {
+    parent: File,
+    temp_name: String,
+    original_name: String,
+    identity: FileIdentity,
+}
+
+/// 批量永久删除多个文件/目录（可跨存储池）：先全部重命名到同目录随机隐藏名
+/// （可回滚阶段），全部成功后再逐个递归删除；任一步校验/重命名失败会恢复原名。
+pub fn purge_batch(params: FilePurgeBatchParams) -> Result<FileOperationResult, Problem> {
+    validate_purge_batch(&params)?;
+    let _op = op_guard();
+    let mut staged: Vec<StagedPurge> = Vec::with_capacity(params.items.len());
+    let stage_result: Result<(), Problem> = (|| {
+        for item in &params.items {
+            let components = relative_components(&item.path)?;
+            let _guard = CredentialGuard::enter(&params.identity)?;
+            let root = open_root(&item.mount_path)?;
+            let (parent, original_name) = open_parent(&root, &components)?;
+            let temp_name = format!(".ovonas-purge-{}", uuid::Uuid::new_v4().simple());
+            rustix::fs::renameat_with(
+                parent.as_fd(),
+                original_name.as_str(),
+                parent.as_fd(),
+                temp_name.as_str(),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| map_io(error.into(), "暂存待永久删除目标失败"))?;
+            staged.push(StagedPurge {
+                parent,
+                temp_name,
+                original_name,
+                identity: params.identity.clone(),
+            });
+        }
+        Ok(())
+    })();
+    if let Err(problem) = stage_result {
+        for item in staged.into_iter().rev() {
+            if CredentialGuard::enter(&item.identity).is_ok() {
+                let _ = rustix::fs::renameat(
+                    item.parent.as_fd(),
+                    item.temp_name.as_str(),
+                    item.parent.as_fd(),
+                    item.original_name.as_str(),
+                );
+            }
+        }
+        return Err(problem);
+    }
+
+    // 原路径已全部消失；逐个删除隐藏暂存项。删除权限/树内容错误仍可能发生在
+    // 这一步，但不会留下“部分原路径已删、部分未删”的可观察半成品状态。
+    let mut first_error: Option<Problem> = None;
+    for item in staged {
+        let outcome = (|| {
+            let _guard = CredentialGuard::enter(&item.identity)?;
+            remove_tree_at(&item.parent, &item.temp_name, 0)
+        })();
+        if let Err(problem) = outcome
+            && first_error.is_none()
+        {
+            first_error = Some(problem);
+        }
+    }
+    if let Some(problem) = first_error {
+        return Err(problem);
     }
     Ok(FileOperationResult::Purged)
 }

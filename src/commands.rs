@@ -6,6 +6,8 @@
 //! * 程序名必须在编译期白名单 [`ALLOWED_PROGRAMS`] 内，不存在 `sh` / `bash` / `dd`；
 //! * 参数逐项检查：`/dev/*` 只能是稳定标识（`by-id` / `partuuid` / `uuid` / `mapper`），
 //!   裸路径只能是受控挂载点（绝对路径、无 `..`、不落在 `/proc` `/sys` `/dev` 等系统位置）；
+//! * Podman 仅允许固定探针/生命周期模板，并且必须通过 [`CommandContext`] 以映射的
+//!   Linux 用户身份运行（rootless），不会以 root 运行容器。
 //! * 不使用 shell，参数原样作为 argv 传给进程；
 //! * 每条命令有超时，输出截断后才写审计。
 //!
@@ -15,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,7 +28,7 @@ use ovonas_storage::CommandSpec;
 /// 单条命令输出最多保留的字节数（保留尾部，异常原因通常在后半段）。
 pub const MAX_OUTPUT_BYTES: usize = 4096;
 
-/// 需要完整读取输出（例如 `docker ps` JSON 列表）时的上限。
+/// 需要完整读取输出（例如 `podman ps` JSON 列表）时的上限。
 pub const MAX_STREAM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// 允许 Helper 执行的程序名（编译期白名单）。
@@ -53,7 +56,8 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "groupmod",
     "groupdel",
     "exportfs",
-    "docker",
+    "podman",
+    "podman-compose",
     "sfdisk",
     // 内部伪命令：由 Rust 直接对块设备写零（不调用外部 dd）。
     "ovonas-zerofill",
@@ -182,7 +186,8 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "groupadd" => validate_groupadd(&spec.args),
         "groupmod" => validate_groupmod(&spec.args),
         "groupdel" => validate_groupdel(&spec.args),
-        "docker" => validate_docker(&spec.args),
+        "podman" => validate_podman(&spec.args),
+        "podman-compose" => validate_podman_compose(&spec.args),
         "sfdisk" => validate_sfdisk(spec),
         "ovonas-zerofill" => validate_zerofill(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
@@ -770,6 +775,22 @@ impl CommandOutput {
 /// 执行器返回的 future（避免引入 `async-trait` 依赖，同时保持 `dyn` 可用）。
 pub type CommandFuture<'a> = Pin<Box<dyn Future<Output = CommandOutput> + Send + 'a>>;
 
+/// 受控子进程上下文。
+///
+/// 绝大多数命令使用默认值（root/当前用户）；只有用户态 Podman 运行时命令会填写
+/// `uid/gid/groups` 与用户级 `HOME/XDG_RUNTIME_DIR`，以目标 Linux 用户身份执行，
+/// 避免以 root 运行容器或让容器继承 Core/nas 的权限。
+#[derive(Debug, Clone, Default)]
+pub struct CommandContext {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// 追加到固定 `PATH`/`LC_ALL` 之后的受控环境变量。
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    /// 输出截断上限；`None` 使用普通 4 KiB。
+    pub max_output: Option<usize>,
+}
+
 /// 命令执行器。实现必须**不经过 shell**。
 pub trait CommandExecutor: std::fmt::Debug + Send + Sync {
     /// 执行一条已构造好的命令；超时后必须终止子进程。
@@ -787,10 +808,23 @@ pub trait CommandExecutor: std::fmt::Debug + Send + Sync {
         self.run(spec, timeout)
     }
 
-    /// 执行只读探针并保留更大的完整输出（`docker ps` 的容器 JSON 行）。
+    /// 执行只读探针并保留更大的完整输出（`podman ps` 的容器 JSON 列表）。
     ///
     /// 默认退回 `run`；真实执行器最多保留 [`MAX_STREAM_OUTPUT_BYTES`]。
     fn run_large<'a>(&'a self, spec: &'a CommandSpec, timeout: Duration) -> CommandFuture<'a> {
+        self.run(spec, timeout)
+    }
+
+    /// 以受控上下文执行（用户态 Podman 运行命令必须走此入口）。
+    ///
+    /// 默认实现退回 `run`（测试记录器无需真的切换用户）；真实执行器会设置
+    /// uid/gid/附加组、环境与工作目录。
+    fn run_context<'a>(
+        &'a self,
+        spec: &'a CommandSpec,
+        _context: &'a CommandContext,
+        timeout: Duration,
+    ) -> CommandFuture<'a> {
         self.run(spec, timeout)
     }
 }
@@ -823,93 +857,176 @@ impl CommandExecutor for RealExecutor {
     ) -> CommandFuture<'a> {
         run_with_stdin_inner(spec, stdin, timeout)
     }
+
+    fn run_context<'a>(
+        &'a self,
+        spec: &'a CommandSpec,
+        context: &'a CommandContext,
+        timeout: Duration,
+    ) -> CommandFuture<'a> {
+        run_real_context(spec, context, timeout)
+    }
 }
 
 fn run_real<'a>(spec: &'a CommandSpec, timeout: Duration, limit: usize) -> CommandFuture<'a> {
     let spec = spec.clone();
-    Box::pin(async move {
-        if let Err(problem) = validate_command(&spec) {
-            return CommandOutput {
-                exit_code: None,
-                success: false,
-                stdout: String::new(),
-                stderr: problem.to_string(),
-                duration: Duration::ZERO,
-                timed_out: false,
-            };
-        }
-        let started = Instant::now();
-        if spec.program == "ovonas-zerofill" {
-            let device = spec.args.first().cloned().unwrap_or_default();
-            return match tokio::time::timeout(timeout, zero_block_device(&device)).await {
-                Ok(Ok(bytes)) => CommandOutput {
-                    exit_code: Some(0),
-                    success: true,
-                    stdout: format!("zeroed {bytes} bytes"),
-                    stderr: String::new(),
-                    duration: started.elapsed(),
-                    timed_out: false,
-                },
-                Ok(Err(error)) => CommandOutput {
-                    exit_code: Some(1),
-                    success: false,
-                    stdout: String::new(),
-                    stderr: format!("块设备写零失败：{error}"),
-                    duration: started.elapsed(),
-                    timed_out: false,
-                },
-                Err(_) => CommandOutput {
-                    exit_code: None,
-                    success: false,
-                    stdout: String::new(),
-                    stderr: format!("块设备写零超时（{} 秒）", timeout.as_secs()),
-                    duration: started.elapsed(),
-                    timed_out: true,
-                },
-            };
-        }
-        let mut command = tokio::process::Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .env_clear()
-            // 固定 PATH：避免调用方环境把攻击者目录排在系统目录之前。
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+    let context = CommandContext {
+        max_output: Some(limit),
+        ..CommandContext::default()
+    };
+    Box::pin(run_real_inner(spec, context, timeout))
+}
 
-        match tokio::time::timeout(timeout, command.output()).await {
-            Ok(Ok(output)) => CommandOutput {
-                exit_code: output.status.code(),
-                success: output.status.success(),
-                stdout: truncate_output_limit(&output.stdout, limit),
-                stderr: truncate_output_limit(&output.stderr, limit),
+fn run_real_context<'a>(
+    spec: &'a CommandSpec,
+    context: &'a CommandContext,
+    timeout: Duration,
+) -> CommandFuture<'a> {
+    let spec = spec.clone();
+    let context = context.clone();
+    Box::pin(run_real_inner(spec, context, timeout))
+}
+
+async fn run_real_inner(
+    spec: CommandSpec,
+    context: CommandContext,
+    timeout: Duration,
+) -> CommandOutput {
+    let limit = context.max_output.unwrap_or(MAX_OUTPUT_BYTES);
+    if let Err(problem) = validate_command(&spec) {
+        return CommandOutput {
+            exit_code: None,
+            success: false,
+            stdout: String::new(),
+            stderr: problem.to_string(),
+            duration: Duration::ZERO,
+            timed_out: false,
+        };
+    }
+    let started = Instant::now();
+    if spec.program == "ovonas-zerofill" {
+        let device = spec.args.first().cloned().unwrap_or_default();
+        return match tokio::time::timeout(timeout, zero_block_device(&device)).await {
+            Ok(Ok(bytes)) => CommandOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: format!("zeroed {bytes} bytes"),
+                stderr: String::new(),
                 duration: started.elapsed(),
                 timed_out: false,
             },
             Ok(Err(error)) => CommandOutput {
-                exit_code: None,
+                exit_code: Some(1),
                 success: false,
                 stdout: String::new(),
-                stderr: format!("无法执行 {}：{error}", spec.program),
+                stderr: format!("块设备写零失败：{error}"),
                 duration: started.elapsed(),
                 timed_out: false,
             },
-            Err(_) => {
-                // `command.output()` 的 future 被丢弃，`kill_on_drop` 终止子进程。
-                CommandOutput {
+            Err(_) => CommandOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+                stderr: format!("块设备写零超时（{} 秒）", timeout.as_secs()),
+                duration: started.elapsed(),
+                timed_out: true,
+            },
+        };
+    }
+    // 切换目标用户使用固定路径的 `setpriv --init-groups`，不依赖 std 里
+    // 尚未稳定的 `CommandExt::groups`，也不需要 unsafe pre_exec。
+    let mut command = if let (Some(uid), Some(gid)) = (context.uid, context.gid) {
+        #[cfg(unix)]
+        {
+            if nix::unistd::geteuid().is_root() {
+                let setpriv = if std::path::Path::new("/usr/bin/setpriv").exists() {
+                    "/usr/bin/setpriv"
+                } else {
+                    "/bin/setpriv"
+                };
+                let mut wrapped = tokio::process::Command::new(setpriv);
+                wrapped
+                    .args([
+                        "--reuid".to_owned(),
+                        uid.to_string(),
+                        "--regid".to_owned(),
+                        gid.to_string(),
+                        "--init-groups".to_owned(),
+                        "--".to_owned(),
+                        spec.program.clone(),
+                    ])
+                    .args(&spec.args);
+                wrapped
+            } else if uid == nix::unistd::geteuid().as_raw()
+                && gid == nix::unistd::getegid().as_raw()
+            {
+                let mut direct = tokio::process::Command::new(&spec.program);
+                direct.args(&spec.args);
+                direct
+            } else {
+                return CommandOutput {
                     exit_code: None,
                     success: false,
                     stdout: String::new(),
-                    stderr: format!("命令超时（{} 秒）", timeout.as_secs()),
+                    stderr: "Helper 未以 root 运行，无法切换到目标用户".to_owned(),
                     duration: started.elapsed(),
-                    timed_out: true,
-                }
+                    timed_out: false,
+                };
             }
         }
-    })
+        #[cfg(not(unix))]
+        {
+            let _ = (uid, gid);
+            unreachable!()
+        }
+    } else {
+        let mut direct = tokio::process::Command::new(&spec.program);
+        direct.args(&spec.args);
+        direct
+    };
+    command
+        .env_clear()
+        // 固定 PATH：避免调用方环境把攻击者目录排在系统目录之前。
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (key, value) in &context.env {
+        command.env(key, value);
+    }
+    if let Some(cwd) = &context.cwd {
+        command.current_dir(cwd);
+    }
+
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => CommandOutput {
+            exit_code: output.status.code(),
+            success: output.status.success(),
+            stdout: truncate_output_limit(&output.stdout, limit),
+            stderr: truncate_output_limit(&output.stderr, limit),
+            duration: started.elapsed(),
+            timed_out: false,
+        },
+        Ok(Err(error)) => CommandOutput {
+            exit_code: None,
+            success: false,
+            stdout: String::new(),
+            stderr: format!("无法执行 {}：{error}", spec.program),
+            duration: started.elapsed(),
+            timed_out: false,
+        },
+        Err(_) => CommandOutput {
+            // `command.output()` 的 future 被丢弃，`kill_on_drop` 终止子进程。
+            exit_code: None,
+            success: false,
+            stdout: String::new(),
+            stderr: format!("命令超时（{} 秒）", timeout.as_secs()),
+            duration: started.elapsed(),
+            timed_out: true,
+        },
+    }
 }
 
 fn run_with_stdin_inner<'a>(
@@ -1131,20 +1248,43 @@ impl CommandExecutor for RecordingExecutor {
     }
 }
 
-fn validate_docker(args: &[String]) -> Result<(), Problem> {
+fn validate_container_id_arg(arg: &str) -> Result<(), Problem> {
+    if !ovonas_common::rpc::is_valid_container_id(arg) {
+        return Err(rejected("容器 ID 必须是 64 位小写十六进制"));
+    }
+    Ok(())
+}
+
+fn validate_podman(args: &[String]) -> Result<(), Problem> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let allowed: &[&[&str]] = &[
         &["version", "--format", "{{.Client.Version}}"],
-        &["version", "--format", "{{.Server.Version}}"],
-        &["compose", "version", "--short"],
-        &["ps", "-a", "--format", "{{json .}}"],
+        &["info", "--format", "{{.Host.Security.Rootless}}"],
+        &["ps", "-a", "--format", "json"],
+        &["images", "--format", "json"],
     ];
     if allowed.iter().any(|candidate| args == *candidate) {
+        return Ok(());
+    }
+    let container_id = match args.as_slice() {
+        ["start", id] | ["rm", id] | ["rm", "--force", id] | ["rmi", id] => *id,
+        ["stop", "--time", "10", id] | ["restart", "--time", "10", id] => *id,
+        ["logs", "--tail", "200", id] => *id,
+        _ => {
+            return Err(rejected(
+                "podman 只允许固定模板：version / info / ps / images / logs / start / stop / restart / rm / rmi",
+            ));
+        }
+    };
+    validate_container_id_arg(container_id)
+}
+
+fn validate_podman_compose(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args == ["--version"] {
         Ok(())
     } else {
-        Err(rejected(
-            "docker 只允许只读探针：version / compose version / ps -a --format {{json .}}",
-        ))
+        Err(rejected("podman-compose 只允许 --version 只读探针"))
     }
 }
 
@@ -1226,7 +1366,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 23);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 24);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),
@@ -1310,27 +1450,37 @@ mod tests {
     }
 
     #[test]
-    fn docker_only_allows_read_only_probes() {
-        assert!(
-            validate_docker(&[
-                "version".into(),
-                "--format".into(),
-                "{{.Client.Version}}".into()
-            ])
-            .is_ok()
-        );
-        assert!(
-            validate_docker(&[
-                "ps".into(),
-                "-a".into(),
-                "--format".into(),
-                "{{json .}}".into()
-            ])
-            .is_ok()
-        );
-        assert!(validate_docker(&["exec".into(), "x".into()]).is_err());
-        assert!(validate_docker(&["run".into(), "--privileged".into(), "alpine".into()]).is_err());
-        assert!(validate_docker(&["ps".into()]).is_err());
+    fn podman_only_allows_fixed_rootless_templates() {
+        let id = "a".repeat(64);
+        for args in [
+            vec!["version", "--format", "{{.Client.Version}}"],
+            vec!["info", "--format", "{{.Host.Security.Rootless}}"],
+            vec!["ps", "-a", "--format", "json"],
+            vec!["images", "--format", "json"],
+            vec!["start", id.as_str()],
+            vec!["stop", "--time", "10", id.as_str()],
+            vec!["restart", "--time", "10", id.as_str()],
+            vec!["rm", id.as_str()],
+            vec!["rm", "--force", id.as_str()],
+            vec!["rmi", id.as_str()],
+            vec!["logs", "--tail", "200", id.as_str()],
+        ] {
+            let owned: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
+            assert!(validate_podman(&owned).is_ok(), "{args:?} 应通过");
+        }
+        for args in [
+            vec!["exec", id.as_str()],
+            vec!["run", "--privileged", "alpine"],
+            vec!["start", "short-id"],
+            vec!["start", "../evil"],
+            vec!["rm", "-f", id.as_str()],
+            vec!["system", "prune"],
+        ] {
+            let owned: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
+            assert!(validate_podman(&owned).is_err(), "{args:?} 必须被拒绝");
+        }
+        assert!(validate_podman_compose(&["--version".into()]).is_ok());
+        assert!(validate_podman_compose(&["up".into(), "-d".into()]).is_err());
     }
 
     #[test]

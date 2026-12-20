@@ -224,6 +224,12 @@ fn harness_with(host: FixtureHost, outputs: Vec<CommandOutput>) -> Harness {
         smb: ovonas_helper::smb::SmbSettings::default(),
         nfs: ovonas_helper::nfs::NfsSettings::default(),
         config_path: dir.path().join("config.toml"),
+        runtime: ovonas_helper::runtime::RuntimeSettings::new(
+            dir.path().join("runtime-state"),
+            dir.path().join("runtime-run"),
+            dir.path().join("subuid"),
+            dir.path().join("subgid"),
+        ),
     });
     Harness {
         state,

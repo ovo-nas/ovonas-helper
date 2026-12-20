@@ -16,7 +16,6 @@ pub const ALLOWED_UNITS: &[(&str, &str)] = &[
     ("ovonas-helper", "ovonas-helper.service"),
     ("smbd", "smbd.service"),
     ("nfs-server", "nfs-server.service"),
-    ("docker", "docker.service"),
 ];
 
 /// `systemctl show` 请求的属性（固定，不接受外部输入）。

@@ -24,7 +24,7 @@ struct Spec {
     note: &'static str,
 }
 
-/// 编译期白名单。`compose` 指 standalone `docker-compose`。
+/// 编译期白名单。`compose` 指 `podman-compose`；`rootless` 指 Helper 用来切换用户的 `setpriv`。
 const SPECS: &[Spec] = &[
     Spec {
         capability: "ext4",
@@ -62,18 +62,25 @@ const SPECS: &[Spec] = &[
         note: "缺少后无法启用 NFS 共享",
     },
     Spec {
-        capability: "docker",
-        program: "docker",
+        capability: "podman",
+        program: "podman",
         class: DependencyClass::Recommended,
         version_args: &["--version"],
-        note: "缺少后无法使用 Docker Runtime Provider",
+        note: "缺少后无法启用用户态 Podman 容器管理",
     },
     Spec {
         capability: "compose",
-        program: "docker-compose",
+        program: "podman-compose",
         class: DependencyClass::Optional,
         version_args: &["--version"],
         note: "缺少后 Compose 应用无法部署",
+    },
+    Spec {
+        capability: "rootless",
+        program: "setpriv",
+        class: DependencyClass::Recommended,
+        version_args: &["--version"],
+        note: "缺少后 Helper 无法切换到映射 Linux 用户运行用户态 Podman",
     },
 ];
 
@@ -326,40 +333,45 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Apt, "smartctl") => &["smartmontools"],
         (PackageManager::Apt, "smb") => &["samba"],
         (PackageManager::Apt, "nfs") => &["nfs-kernel-server"],
-        (PackageManager::Apt, "docker") => &["docker.io"],
-        (PackageManager::Apt, "compose") => &["docker-compose-plugin"],
+        (PackageManager::Apt, "podman") => &["podman"],
+        (PackageManager::Apt, "compose") => &["podman-compose"],
+        (PackageManager::Apt, "rootless") => &["util-linux"],
 
         (PackageManager::Dnf, "ext4") => &["e2fsprogs"],
         (PackageManager::Dnf, "btrfs") => &["btrfs-progs"],
         (PackageManager::Dnf, "smartctl") => &["smartmontools"],
         (PackageManager::Dnf, "smb") => &["samba"],
         (PackageManager::Dnf, "nfs") => &["nfs-utils"],
-        (PackageManager::Dnf, "docker") => &["docker"],
-        (PackageManager::Dnf, "compose") => &["docker-compose-plugin"],
+        (PackageManager::Dnf, "podman") => &["podman"],
+        (PackageManager::Dnf, "compose") => &["podman-compose"],
+        (PackageManager::Dnf, "rootless") => &["util-linux"],
 
         (PackageManager::Pacman, "ext4") => &["e2fsprogs"],
         (PackageManager::Pacman, "btrfs") => &["btrfs-progs"],
         (PackageManager::Pacman, "smartctl") => &["smartmontools"],
         (PackageManager::Pacman, "smb") => &["samba"],
         (PackageManager::Pacman, "nfs") => &["nfs-utils"],
-        (PackageManager::Pacman, "docker") => &["docker"],
-        (PackageManager::Pacman, "compose") => &["docker-compose"],
+        (PackageManager::Pacman, "podman") => &["podman"],
+        (PackageManager::Pacman, "compose") => &["podman-compose"],
+        (PackageManager::Pacman, "rootless") => &["util-linux"],
 
         (PackageManager::Zypper, "ext4") => &["e2fsprogs"],
         (PackageManager::Zypper, "btrfs") => &["btrfsprogs"],
         (PackageManager::Zypper, "smartctl") => &["smartmontools"],
         (PackageManager::Zypper, "smb") => &["samba"],
         (PackageManager::Zypper, "nfs") => &["nfs-kernel-server"],
-        (PackageManager::Zypper, "docker") => &["docker"],
-        (PackageManager::Zypper, "compose") => &["docker-compose"],
+        (PackageManager::Zypper, "podman") => &["podman"],
+        (PackageManager::Zypper, "compose") => &["podman-compose"],
+        (PackageManager::Zypper, "rootless") => &["util-linux"],
 
         (PackageManager::Apk, "ext4") => &["e2fsprogs"],
         (PackageManager::Apk, "btrfs") => &["btrfs-progs"],
         (PackageManager::Apk, "smartctl") => &["smartmontools"],
         (PackageManager::Apk, "smb") => &["samba"],
         (PackageManager::Apk, "nfs") => &["nfs-utils"],
-        (PackageManager::Apk, "docker") => &["docker"],
-        (PackageManager::Apk, "compose") => &["docker-cli-compose"],
+        (PackageManager::Apk, "podman") => &["podman"],
+        (PackageManager::Apk, "compose") => &["podman-compose"],
+        (PackageManager::Apk, "rootless") => &["util-linux"],
 
         _ => &[],
     };
@@ -441,8 +453,14 @@ mod tests {
     }
 
     #[test]
-    fn only_docker_is_checked_as_container_runtime() {
+    fn only_podman_is_checked_as_container_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
+        write_script(
+            dir.path(),
+            "podman",
+            "#!/bin/sh\necho \"podman version 4.3.1\"\n",
+            0o755,
+        );
         write_script(
             dir.path(),
             "docker",
@@ -455,9 +473,9 @@ mod tests {
             report
                 .items
                 .iter()
-                .any(|item| item.capability == "docker" && item.present)
+                .any(|item| item.capability == "podman" && item.present)
         );
-        assert!(!report.items.iter().any(|item| item.capability == "podman"));
+        assert!(!report.items.iter().any(|item| item.capability == "docker"));
     }
 
     #[test]

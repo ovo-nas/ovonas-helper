@@ -94,6 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             exports_file: config.shares.nfs_exports_file.clone(),
         },
         args.config.clone(),
+        ovonas_helper::runtime::RuntimeSettings::from_config(&config.runtime),
     ));
 
     tracing::info!(

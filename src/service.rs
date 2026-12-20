@@ -75,6 +75,8 @@ pub struct HelperState {
     pub nfs: NfsSettings,
     /// `config.toml` 路径（设置写回由 Helper 以 root 完成）。
     pub config_path: std::path::PathBuf,
+    /// 用户态 Podman 路径（按映射 Linux 用户隔离）。
+    pub runtime: crate::runtime::RuntimeSettings,
 }
 
 impl HelperState {
@@ -90,6 +92,7 @@ impl HelperState {
         smb: SmbSettings,
         nfs: NfsSettings,
         config_path: std::path::PathBuf,
+        runtime: crate::runtime::RuntimeSettings,
     ) -> Self {
         Self {
             verifier,
@@ -104,6 +107,7 @@ impl HelperState {
             smb,
             nfs,
             config_path,
+            runtime,
         }
     }
 }
@@ -153,8 +157,24 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::NfsApply(params) => nfs_apply(&state, params, request_id).await,
         RpcRequest::SmbSetPassword(params) => smb_set_password(&state, params, request_id).await,
         RpcRequest::ConfigPatch(params) => config_patch(&state, params, request_id).await,
-        RpcRequest::GetRuntimeStatus(_) => get_runtime_status(&state, request_id).await,
-        RpcRequest::RuntimeListContainers(_) => list_containers(&state, request_id).await,
+        RpcRequest::GetRuntimeStatus(params) => {
+            get_runtime_status(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeListContainers(params) => {
+            list_containers(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeContainerLogs(params) => {
+            container_logs(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeContainerAction(params) => {
+            container_action(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeListImages(params) => {
+            runtime_list_images(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeImageRemove(params) => {
+            runtime_image_remove(&state, params, request_id).await
+        }
         RpcRequest::StorageListDevices(params) => {
             list_storage_devices(&state, params, request_id).await
         }
@@ -695,34 +715,71 @@ async fn delete_file(
     .await
 }
 
+fn prepare_runtime_user(
+    state: &HelperState,
+    user_id: i64,
+    request_id: RequestId,
+    method: &str,
+) -> Result<crate::runtime::PreparedUser, Problem> {
+    match state.runtime.prepare(&state.identity, user_id) {
+        Ok(user) => Ok(user),
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Denied,
+                Some(serde_json::json!({
+                    "user_id": user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
 async fn get_runtime_status(
     state: &HelperState,
+    params: ovonas_common::rpc::GetRuntimeStatusParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
-    let status = crate::runtime::status(state.executor.as_ref()).await;
+    let user = prepare_runtime_user(state, params.user_id, request_id, "get_runtime_status")?;
+    let status = crate::runtime::status(state.executor.as_ref(), &user).await;
     audit_rpc(
         state,
         request_id,
         "get_runtime_status",
         AuditOutcome::Success,
         Some(serde_json::json!({
+            "user_id": params.user_id,
             "installed": status.installed,
             "running": status.running,
             "runtime": status.runtime,
+            "mode": status.mode,
+            "host_user": user.host_username,
         })),
     );
     Ok(RpcResult::RuntimeStatus(status))
 }
 
-async fn list_containers(state: &HelperState, request_id: RequestId) -> Result<RpcResult, Problem> {
-    match crate::runtime::list_containers(state.executor.as_ref()).await {
+async fn list_containers(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeListContainersParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let user = prepare_runtime_user(state, params.user_id, request_id, "runtime_list_containers")?;
+    match crate::runtime::list_containers(state.executor.as_ref(), &user).await {
         Ok(list) => {
             audit_rpc(
                 state,
                 request_id,
                 "runtime_list_containers",
                 AuditOutcome::Success,
-                Some(serde_json::json!({ "count": list.items.len() })),
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "count": list.items.len(),
+                })),
             );
             Ok(RpcResult::RuntimeContainers(list))
         }
@@ -732,7 +789,378 @@ async fn list_containers(state: &HelperState, request_id: RequestId) -> Result<R
                 request_id,
                 "runtime_list_containers",
                 AuditOutcome::Failure,
-                Some(serde_json::json!({ "code": problem.code })),
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn container_logs(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeContainerLogsParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let user = prepare_runtime_user(state, params.user_id, request_id, "runtime_container_logs")?;
+    match crate::runtime::logs(state.executor.as_ref(), &user, &params.container_id).await {
+        Ok(logs) => {
+            audit_rpc(
+                state,
+                request_id,
+                "runtime_container_logs",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "container_id": params.container_id,
+                    "bytes": logs.logs.len(),
+                })),
+            );
+            Ok(RpcResult::RuntimeLogs(logs))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "runtime_container_logs",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "container_id": params.container_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn container_action(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeContainerActionParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{container_action_digest, container_action_target};
+
+    let method = "runtime_container_action";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let list = match crate::runtime::list_containers(state.executor.as_ref(), &user).await {
+        Ok(list) => list,
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "action": params.action.as_str(),
+                    "code": problem.code,
+                })),
+            );
+            return Err(problem);
+        }
+    };
+    let Some(container) = list
+        .items
+        .into_iter()
+        .find(|item| item.id == params.container_id)
+    else {
+        let problem = Problem::new(
+            codes::RUNTIME_CONTAINER_NOT_FOUND,
+            "目标容器不存在于当前用户的用户态 Podman 中",
+        )
+        .with_detail(format!("container_id={}", params.container_id));
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "container_id": params.container_id,
+                "action": params.action.as_str(),
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    };
+    if let Err(problem) = crate::runtime::check_action_target(&container, params.action) {
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "container_id": params.container_id,
+                "action": params.action.as_str(),
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+
+    // 票据绑定动作与容器 ID；Helper 独立重建目标/摘要，拒绝 Core 或客户端篡改字段。
+    let expected_op = params.action.operation_kind();
+    let target = container_action_target(&container.id);
+    let digest = container_action_digest(params.action, &container.id);
+    if params.ticket.op != expected_op
+        || params.ticket.target != target
+        || params.ticket.operation_digest != digest
+    {
+        let problem = Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "容器操作票据的目标、动作或摘要与请求不一致",
+        );
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "container_id": params.container_id,
+                "action": params.action.as_str(),
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+    if let Err(error) = state.tickets.verify_and_consume(
+        &params.ticket.token,
+        expected_op,
+        &target,
+        &digest,
+        Utc::now(),
+    ) {
+        let problem = Problem::from(error);
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "container_id": params.container_id,
+                "action": params.action.as_str(),
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+
+    match crate::runtime::execute_action(
+        state.executor.as_ref(),
+        &user,
+        &container.id,
+        params.action,
+    )
+    .await
+    {
+        Ok(message) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "container_id": container.id,
+                    "action": params.action.as_str(),
+                })),
+            );
+            Ok(RpcResult::RuntimeAction(
+                ovonas_common::rpc::RuntimeActionOutcome {
+                    container_id: container.id,
+                    action: params.action,
+                    message,
+                },
+            ))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "container_id": container.id,
+                    "action": params.action.as_str(),
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_list_images(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeListImagesParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let user = prepare_runtime_user(state, params.user_id, request_id, "runtime_list_images")?;
+    match crate::runtime::list_images(state.executor.as_ref(), &user).await {
+        Ok(list) => {
+            audit_rpc(
+                state,
+                request_id,
+                "runtime_list_images",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "count": list.items.len(),
+                })),
+            );
+            Ok(RpcResult::RuntimeImages(list))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "runtime_list_images",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_image_remove(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeImageRemoveParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{
+        OperationKind, image_remove_digest, image_remove_target, is_valid_image_id,
+    };
+    let method = "runtime_image_remove";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    if !is_valid_image_id(&params.image_id) {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "镜像 ID 必须是完整的 64 位十六进制",
+        ));
+    }
+    let list = match crate::runtime::list_images(state.executor.as_ref(), &user).await {
+        Ok(list) => list,
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "image_id": params.image_id,
+                    "code": problem.code,
+                })),
+            );
+            return Err(problem);
+        }
+    };
+    if !list.items.iter().any(|item| item.id == params.image_id) {
+        let problem = Problem::new(
+            codes::RUNTIME_IMAGE_NOT_FOUND,
+            "目标镜像不存在于当前用户的用户态 Podman 中",
+        )
+        .with_detail(format!("image_id={}", params.image_id));
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "image_id": params.image_id,
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+    let expected_op = OperationKind::ImageRemove;
+    let target = image_remove_target(&params.image_id);
+    let digest = image_remove_digest(&params.image_id);
+    if params.ticket.op != expected_op
+        || params.ticket.target != target
+        || params.ticket.operation_digest != digest
+    {
+        let problem = Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "镜像删除票据的目标或摘要与请求不一致",
+        );
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "image_id": params.image_id,
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+    if let Err(error) = state.tickets.verify_and_consume(
+        &params.ticket.token,
+        expected_op,
+        &target,
+        &digest,
+        Utc::now(),
+    ) {
+        let problem = Problem::from(error);
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "image_id": params.image_id,
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+    match crate::runtime::remove_image(state.executor.as_ref(), &user, &params.image_id).await {
+        Ok(message) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "image_id": params.image_id,
+                })),
+            );
+            Ok(RpcResult::RuntimeImageAction(
+                ovonas_common::rpc::ImageRemoveOutcome {
+                    image_id: params.image_id,
+                    message,
+                },
+            ))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "image_id": params.image_id,
+                    "code": problem.code,
+                })),
             );
             Err(problem)
         }
@@ -1479,6 +1907,26 @@ async fn linux_user_delete(
             )
             .with_detail(format!("linux username={}", host_user.name)));
         }
+        // 清理该用户的用户态 Podman 容器/镜像/存储，防止 UID 复用后新用户继承旧容器。
+        let has_runtime_state = [
+            state.runtime.state_dir.join(params.uid.to_string()),
+            state.runtime.run_dir.join(params.uid.to_string()),
+        ]
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok());
+        if has_runtime_state {
+            let prepared = state.runtime.prepare(&state.identity, params.user_id)?;
+            if prepared.uid != params.uid {
+                return Err(Problem::new(
+                    codes::CONFLICT,
+                    "用户态运行时映射 UID 与待删除用户不一致",
+                ));
+            }
+            crate::runtime::remove_all_containers(state.executor.as_ref(), &prepared).await?;
+            crate::runtime::remove_user_state(&state.runtime, params.uid)?;
+        }
+        // rootless Podman 会留下 pause 进程；userdel 会因该进程占用 UID 失败。
+        crate::runtime::terminate_uid_processes(params.uid)?;
         exec_account_command(state, "userdel", std::slice::from_ref(&host_user.name)).await?;
         if let Ok(Some(group)) = Group::from_gid(Gid::from_raw(params.gid))
             && group.name == params.username

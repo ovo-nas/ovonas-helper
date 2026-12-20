@@ -2182,19 +2182,6 @@ fn write_user_file(
 fn write_registries_conf(user: &PreparedUser, mirrors: &[String]) -> Result<(), Problem> {
     let dir = user.home.join(".config/ovonas");
     let path = dir.join("registries.conf");
-    if mirrors.is_empty() {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(
-                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理加速源配置失败")
-                        .with_detail(error.to_string()),
-                );
-            }
-        }
-        return Ok(());
-    }
     ensure_user_dir(
         &user.home.join(".config"),
         user.uid,
@@ -2202,8 +2189,9 @@ fn write_registries_conf(user: &PreparedUser, mirrors: &[String]) -> Result<(), 
         user.privileged,
     )?;
     ensure_user_dir(&dir, user.uid, user.gid, user.privileged)?;
+    // 始终显式写入 Docker Hub 官方默认源；加速源只是追加在前的镜像回退。
     let mut content = String::from(
-        "# 由 ovoNAS 管理：Docker Hub 镜像加速（按顺序尝试）\nunqualified-search-registries = [\"docker.io\"]\n\n[[registry]]\nlocation = \"docker.io\"\n",
+        "# 由 ovoNAS 管理：Docker Hub 官方默认源与镜像加速（加速源按顺序优先尝试）\nunqualified-search-registries = [\"docker.io\"]\n\n[[registry]]\nlocation = \"docker.io\"\n",
     );
     for mirror in mirrors {
         let location = mirror
@@ -3224,5 +3212,23 @@ mod tests {
         assert_eq!(detect_storage_driver(dir.path()), "overlay");
         std::fs::create_dir(dir.path().join("vfs")).expect("mkdir");
         assert_eq!(detect_storage_driver(dir.path()), "vfs");
+    }
+
+    #[test]
+    fn registries_conf_always_contains_dockerhub_default_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_string_lossy().into_owned();
+        let user = test_user(&home, &home);
+        write_registries_conf(&user, &[]).expect("写入默认配置");
+        let path = dir.path().join(".config/ovonas/registries.conf");
+        let text = std::fs::read_to_string(&path).expect("读取配置");
+        assert!(text.contains("location = \"docker.io\""), "{text}");
+        assert!(!text.contains("[[registry.mirror]]"), "{text}");
+        write_registries_conf(&user, &["https://mirror.example.com/".to_owned()])
+            .expect("写入加速源");
+        let text = std::fs::read_to_string(&path).expect("读取配置");
+        assert!(text.contains("location = \"docker.io\""), "{text}");
+        assert!(text.contains("[[registry.mirror]]"), "{text}");
+        assert!(text.contains("location = \"mirror.example.com\""), "{text}");
     }
 }

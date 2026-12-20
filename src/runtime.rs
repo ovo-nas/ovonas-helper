@@ -115,6 +115,12 @@ struct StoredPrefs {
     service_enabled: bool,
     #[serde(default)]
     auto_start: bool,
+    /// 选中的 ovoNAS 存储池 UUID；None 表示系统默认位置。
+    #[serde(default)]
+    storage_pool_id: Option<String>,
+    /// 存储池挂载根路径（由 Helper 校验后保存）。
+    #[serde(default)]
+    storage_pool_root: Option<String>,
 }
 
 impl Default for StoredPrefs {
@@ -124,6 +130,8 @@ impl Default for StoredPrefs {
             proxy: StoredProxy::default(),
             service_enabled: true,
             auto_start: false,
+            storage_pool_id: None,
+            storage_pool_root: None,
         }
     }
 }
@@ -185,7 +193,7 @@ impl StoredPrefs {
         env
     }
 
-    fn view(&self) -> RuntimePreferences {
+    fn view(&self, storage_path: &Path) -> RuntimePreferences {
         RuntimePreferences {
             mirrors: self.mirrors.clone(),
             proxy: ProxySettingsView {
@@ -197,6 +205,8 @@ impl StoredPrefs {
             },
             service_enabled: self.service_enabled,
             auto_start: self.auto_start,
+            storage_pool_id: self.storage_pool_id.clone(),
+            storage_path: Some(storage_path.display().to_string()),
         }
     }
 }
@@ -212,12 +222,35 @@ pub struct PreparedUser {
     pub runtime_dir: PathBuf,
     prefs: StoredPrefs,
     privileged: bool,
+    /// 选中的存储空间不可用时记录原因（偏好类操作仍可读取/切换）。
+    storage_error: Option<String>,
 }
 
 impl PreparedUser {
     #[must_use]
+    pub fn data_home(&self) -> PathBuf {
+        if let Some(root) = &self.prefs.storage_pool_root {
+            Path::new(root)
+                .join(".ovonas/runtime")
+                .join(self.uid.to_string())
+        } else {
+            self.home.join(".local/share")
+        }
+    }
+
+    #[must_use]
     pub fn storage_path(&self) -> PathBuf {
-        self.home.join(".local/share/containers/storage")
+        self.data_home().join("containers/storage")
+    }
+
+    #[must_use]
+    pub fn storage_error(&self) -> Option<&str> {
+        self.storage_error.as_deref()
+    }
+
+    #[must_use]
+    pub fn preferences_view(&self) -> RuntimePreferences {
+        self.prefs.view(&self.storage_path())
     }
 
     pub fn ensure_service_enabled(&self) -> Result<(), Problem> {
@@ -244,7 +277,7 @@ impl PreparedUser {
     /// 构造给受控执行器使用的用户上下文。
     #[must_use]
     pub fn context(&self, max_output: Option<usize>) -> CommandContext {
-        let data_home = self.home.join(".local/share");
+        let data_home = self.data_home();
         let config_home = self.home.join(".config");
         let cache_home = self.home.join(".cache");
         let registries = self.home.join(".config/ovonas/registries.conf");
@@ -285,6 +318,24 @@ impl RuntimeSettings {
     /// `/etc/subuid` `/etc/subgid`；开发模式（Helper 非 root）只允许操作当前
     /// 进程自己的映射 UID，方便本地体验且不会越权。
     pub fn prepare(&self, identity: &IdentityMap, user_id: i64) -> Result<PreparedUser, Problem> {
+        self.prepare_internal(identity, user_id, true)
+    }
+
+    /// 偏好设置与存储位置切换使用：即使当前所选存储空间临时不可用也允许读取和修改设置。
+    pub fn prepare_lenient(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+    ) -> Result<PreparedUser, Problem> {
+        self.prepare_internal(identity, user_id, false)
+    }
+
+    fn prepare_internal(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+        require_storage: bool,
+    ) -> Result<PreparedUser, Problem> {
         if user_id <= 0 {
             return Err(Problem::new(codes::VALIDATION, "user_id 不合法"));
         }
@@ -351,6 +402,15 @@ impl RuntimeSettings {
         }
         ensure_user_dir(&runtime_dir, entry.uid, entry.gid, is_root)?;
         let prefs = self.load_prefs(entry.uid)?;
+        let mut storage_error = None;
+        if let Some(root) = prefs.storage_pool_root.as_deref() {
+            if let Err(problem) = ensure_selected_storage(root, entry.uid, entry.gid, is_root) {
+                if require_storage {
+                    return Err(problem);
+                }
+                storage_error = Some(problem_text(&problem));
+            }
+        }
 
         Ok(PreparedUser {
             user_id,
@@ -361,6 +421,7 @@ impl RuntimeSettings {
             runtime_dir,
             prefs,
             privileged: is_root,
+            storage_error,
         })
     }
 
@@ -471,7 +532,7 @@ impl RuntimeSettings {
         identity: &IdentityMap,
         user_id: i64,
     ) -> Result<RuntimePreferences, Problem> {
-        Ok(self.prepare(identity, user_id)?.prefs.view())
+        Ok(self.prepare_lenient(identity, user_id)?.preferences_view())
     }
 
     pub fn update_mirrors(
@@ -480,7 +541,7 @@ impl RuntimeSettings {
         user_id: i64,
         mirrors: Vec<String>,
     ) -> Result<RuntimePreferences, Problem> {
-        let mut user = self.prepare(identity, user_id)?;
+        let mut user = self.prepare_lenient(identity, user_id)?;
         let mut normalized = Vec::new();
         for raw in mirrors {
             let value = raw.trim().trim_end_matches('/').to_owned();
@@ -507,7 +568,7 @@ impl RuntimeSettings {
         write_registries_conf(&user, &normalized)?;
         user.prefs.mirrors = normalized;
         self.save_prefs(user.uid, &user.prefs)?;
-        Ok(user.prefs.view())
+        Ok(user.preferences_view())
     }
 
     pub fn update_proxy(
@@ -516,7 +577,7 @@ impl RuntimeSettings {
         user_id: i64,
         input: ProxySettingsInput,
     ) -> Result<RuntimePreferences, Problem> {
-        let mut user = self.prepare(identity, user_id)?;
+        let mut user = self.prepare_lenient(identity, user_id)?;
         let server = input.server.trim().trim_end_matches('/').to_owned();
         if input.enabled
             && (server.is_empty()
@@ -569,7 +630,7 @@ impl RuntimeSettings {
         }
         user.prefs.proxy.no_proxy = no_proxy;
         self.save_prefs(user.uid, &user.prefs)?;
-        Ok(user.prefs.view())
+        Ok(user.preferences_view())
     }
 
     pub fn update_service(
@@ -579,11 +640,176 @@ impl RuntimeSettings {
         service_enabled: bool,
         auto_start: bool,
     ) -> Result<RuntimePreferences, Problem> {
-        let mut user = self.prepare(identity, user_id)?;
+        let mut user = self.prepare_lenient(identity, user_id)?;
         user.prefs.service_enabled = service_enabled;
         user.prefs.auto_start = auto_start;
         self.save_prefs(user.uid, &user.prefs)?;
-        Ok(user.prefs.view())
+        Ok(user.preferences_view())
+    }
+
+    /// 切换当前用户的 Podman 数据存储位置（系统默认或某个已挂载存储池）。
+    ///
+    /// 已有容器/镜像数据会在停止容器后通过受控用户态 `cp -a` 迁移到新位置；
+    /// 目标已有数据时拒绝覆盖。迁移成功后写入用户态 `storage.conf` 并清理旧数据副本。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_storage(
+        &self,
+        executor: &dyn CommandExecutor,
+        identity: &IdentityMap,
+        user_id: i64,
+        storage_pool_id: Option<String>,
+        mount_path: Option<String>,
+    ) -> Result<RuntimePreferences, Problem> {
+        let mut user = self.prepare_lenient(identity, user_id)?;
+        let new_pool_id = storage_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = &new_pool_id {
+            if id.len() > 128
+                || !id
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            {
+                return Err(Problem::new(codes::VALIDATION, "存储池标识不合法"));
+            }
+        }
+        let new_root = match (&new_pool_id, mount_path.as_deref()) {
+            (None, None) => None,
+            (Some(_), Some(raw)) => Some(validate_storage_mount_path(raw)?),
+            _ => {
+                return Err(Problem::new(
+                    codes::VALIDATION,
+                    "存储池 ID 与挂载路径必须同时提供或同时为空",
+                ));
+            }
+        };
+        if let Some(root) = new_root.as_deref() {
+            ensure_selected_storage(root, user.uid, user.gid, user.privileged)?;
+        }
+        let target_storage = match new_root.as_deref() {
+            Some(root) => Path::new(root)
+                .join(".ovonas/runtime")
+                .join(user.uid.to_string())
+                .join("containers/storage"),
+            None => ensure_default_containers_dir(&user)?.join("storage"),
+        };
+        let target_data_home = target_storage
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or_else(|| Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "目标存储路径缺少父目录"))?;
+        let old_storage = user.storage_path();
+        let unchanged = user.prefs.storage_pool_id == new_pool_id
+            && user.prefs.storage_pool_root == new_root
+            && target_storage == old_storage;
+        if unchanged {
+            if new_root.is_some() {
+                write_storage_conf(
+                    &user,
+                    &target_storage,
+                    detect_storage_driver(&target_storage),
+                )?;
+            } else {
+                remove_storage_conf(&user)?;
+            }
+            return Ok(user.preferences_view());
+        }
+
+        let old_exists = user.storage_error.is_none() && is_real_dir(&old_storage)?;
+        let mut driver = if old_exists {
+            detect_storage_driver(&old_storage)
+        } else if is_real_dir(&target_storage)? {
+            detect_storage_driver(&target_storage)
+        } else {
+            "overlay"
+        };
+        if old_exists && old_storage != target_storage {
+            if !target_storage.exists() {
+                // 目标尚未创建，由 cp 创建。
+            } else if target_storage.is_dir() && dir_is_empty(&target_storage)? {
+                std::fs::remove_dir(&target_storage).map_err(|error| {
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理空目标目录失败")
+                        .with_detail(format!("{}: {error}", target_storage.display()))
+                })?;
+            } else {
+                return Err(
+                    Problem::new(codes::CONFLICT, "目标存储位置已有容器数据，无法覆盖")
+                        .with_detail(target_storage.display().to_string()),
+                );
+            }
+            stop_all_containers(executor, &user).await?;
+            // 等待所有容器真正进入停止态后再复制，避免复制到 stopping 中间状态。
+            for _ in 0..20 {
+                let all_stopped = match list_containers_raw(executor, &user).await {
+                    Ok(list) => !list.items.iter().any(|item| {
+                        matches!(
+                            item.state.as_str(),
+                            "running" | "stopping" | "restarting" | "paused"
+                        )
+                    }),
+                    Err(_) => true,
+                };
+                if all_stopped {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let context = user.context(None);
+            let Some(output) = run_user(
+                executor,
+                &context,
+                "cp",
+                &[
+                    "-a",
+                    "--",
+                    &old_storage.display().to_string(),
+                    &target_storage.display().to_string(),
+                ],
+                Duration::from_secs(900),
+            )
+            .await
+            else {
+                return Err(Problem::new(
+                    codes::RUNTIME_COMMAND_FAILED,
+                    "迁移容器存储数据失败（无法执行 cp）",
+                ));
+            };
+            if !output.success {
+                let _ = std::fs::remove_dir_all(&target_storage);
+                return Err(
+                    Problem::new(codes::RUNTIME_COMMAND_FAILED, "迁移容器存储数据失败")
+                        .with_detail(short_detail(if output.stderr.trim().is_empty() {
+                            &output.stdout
+                        } else {
+                            &output.stderr
+                        })),
+                );
+            }
+            if !is_real_dir(&target_storage)? {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "迁移后的目标存储目录不存在或不是普通目录",
+                )
+                .with_detail(target_storage.display().to_string()));
+            }
+            driver = detect_storage_driver(&target_storage);
+        }
+
+        if new_root.is_some() {
+            write_storage_conf(&user, &target_storage, driver)?;
+        } else {
+            remove_storage_conf(&user)?;
+        }
+        user.prefs.storage_pool_id = new_pool_id;
+        user.prefs.storage_pool_root = new_root;
+        self.save_prefs(user.uid, &user.prefs)?;
+        // 迁移成功后清理旧位置副本，避免磁盘重复占用；失败不影响已切换的新位置。
+        if old_exists && old_storage != target_storage && old_storage != target_data_home {
+            let _ = std::fs::remove_dir_all(&old_storage);
+        }
+        Ok(user.preferences_view())
     }
 
     pub fn current_service_enabled(
@@ -591,7 +817,319 @@ impl RuntimeSettings {
         identity: &IdentityMap,
         user_id: i64,
     ) -> Result<bool, Problem> {
-        Ok(self.prepare(identity, user_id)?.prefs.service_enabled)
+        Ok(self
+            .prepare_lenient(identity, user_id)?
+            .prefs
+            .service_enabled)
+    }
+}
+
+fn read_stored_prefs_file(path: &Path) -> Result<Option<StoredPrefs>, Problem> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "偏好设置文件必须是普通文件",
+                )
+                .with_detail(path.display().to_string()));
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).custom_flags(O_NOFOLLOW);
+            let mut file = options.open(path).map_err(|error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "打开偏好设置失败")
+                    .with_detail(error.to_string())
+            })?;
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(|error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取偏好设置失败")
+                    .with_detail(error.to_string())
+            })?;
+            let prefs = serde_json::from_str(&text).map_err(|error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "偏好设置文件损坏")
+                    .with_detail(error.to_string())
+            })?;
+            Ok(Some(prefs))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取偏好设置属性失败")
+                .with_detail(error.to_string()),
+        ),
+    }
+}
+
+fn problem_text(problem: &Problem) -> String {
+    problem
+        .detail
+        .clone()
+        .unwrap_or_else(|| problem.message.clone())
+}
+
+fn is_real_dir(path: &Path) -> Result<bool, Problem> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "运行时存储路径必须是普通目录（拒绝符号链接/文件）",
+                )
+                .with_detail(path.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取运行时存储路径失败")
+                .with_detail(format!("{}: {error}", path.display())),
+        ),
+    }
+}
+
+fn dir_is_empty(path: &Path) -> Result<bool, Problem> {
+    let mut entries = std::fs::read_dir(path).map_err(|error| {
+        Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取存储目录失败")
+            .with_detail(format!("{}: {error}", path.display()))
+    })?;
+    Ok(entries.next().is_none())
+}
+
+const STORAGE_RESERVED_PREFIXES: &[&str] = &[
+    "/proc", "/sys", "/dev", "/boot", "/efi", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+    "/run", "/home", "/root", "/var", "/opt", "/tmp",
+];
+
+fn validate_storage_mount_path(raw: &str) -> Result<String, Problem> {
+    if raw.is_empty()
+        || raw.len() > 4096
+        || !raw.starts_with('/')
+        || raw == "/"
+        || raw.ends_with('/')
+        || raw.contains("//")
+        || raw
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '\\'))
+    {
+        return Err(
+            Problem::new(codes::VALIDATION, "存储空间挂载路径不合法").with_detail(raw.to_owned())
+        );
+    }
+    if raw
+        .split('/')
+        .skip(1)
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "存储空间挂载路径不允许包含 . 或 ..",
+        ));
+    }
+    for prefix in STORAGE_RESERVED_PREFIXES {
+        if raw == *prefix || raw.starts_with(&format!("{prefix}/")) {
+            return Err(Problem::new(
+                codes::VALIDATION,
+                "存储空间挂载路径落在系统保留位置，拒绝使用",
+            )
+            .with_detail(format!("{raw}（{prefix}）")));
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+fn mountinfo_unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            if let Ok(octal) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                if let Ok(code) = u8::from_str_radix(octal, 8) {
+                    out.push(code as char);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn is_mount_point(path: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    content.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .is_some_and(|mount| mountinfo_unescape(mount) == path)
+    })
+}
+
+fn ensure_service_dir(path: &Path, mode: u32, privileged: bool) -> Result<(), Problem> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "存储空间管理目录必须是普通目录（拒绝符号链接/文件）",
+                )
+                .with_detail(path.display().to_string()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path).map_err(|error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "创建存储空间管理目录失败")
+                    .with_detail(format!("{}: {error}", path.display()))
+            })?;
+        }
+        Err(error) => {
+            return Err(
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取存储空间管理目录失败")
+                    .with_detail(format!("{}: {error}", path.display())),
+            );
+        }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+        Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "设置存储空间管理目录权限失败",
+        )
+        .with_detail(format!("{}: {error}", path.display()))
+    })?;
+    if privileged {
+        std::os::unix::fs::chown(path, Some(0), Some(0)).map_err(|error| {
+            Problem::new(
+                codes::RUNTIME_ROOTLESS_SETUP,
+                "设置存储空间管理目录属主失败",
+            )
+            .with_detail(format!("{}: {error}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_storage_pool_root(
+    root: &str,
+    uid: u32,
+    gid: u32,
+    privileged: bool,
+) -> Result<(), Problem> {
+    let normalized = validate_storage_mount_path(root)?;
+    let root_path = Path::new(&normalized);
+    if !is_real_dir(root_path)? {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "所选存储空间未挂载或目录不存在",
+        )
+        .with_detail(root.to_owned()));
+    }
+    if privileged {
+        if !is_mount_point(root) {
+            return Err(
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "所选存储空间当前未挂载")
+                    .with_detail(root.to_owned()),
+            );
+        }
+        // rootless Podman 以映射用户身份访问池内隐藏目录；若池根目录没有
+        // 其他人执行位，仅补 x（不授予读/写/列目录），避免改动用户文件布局。
+        let mode = std::fs::symlink_metadata(root_path)
+            .map_err(|error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取存储空间根目录属性失败")
+                    .with_detail(format!("{}: {error}", root_path.display()))
+            })?
+            .permissions()
+            .mode()
+            & 0o7777;
+        if mode & 0o001 == 0 {
+            std::fs::set_permissions(root_path, std::fs::Permissions::from_mode(mode | 0o001))
+                .map_err(|error| {
+                    Problem::new(
+                        codes::RUNTIME_ROOTLESS_SETUP,
+                        "设置存储空间目录遍历权限失败",
+                    )
+                    .with_detail(format!("{}: {error}", root_path.display()))
+                })?;
+        }
+    }
+    let base = root_path.join(".ovonas");
+    ensure_service_dir(&base, 0o711, privileged)?;
+    let runtime = base.join("runtime");
+    ensure_service_dir(&runtime, 0o711, privileged)?;
+    let user_dir = runtime.join(uid.to_string());
+    ensure_user_dir(&user_dir, uid, gid, privileged)?;
+    Ok(())
+}
+
+fn ensure_selected_storage(
+    root: &str,
+    uid: u32,
+    gid: u32,
+    privileged: bool,
+) -> Result<(), Problem> {
+    ensure_storage_pool_root(root, uid, gid, privileged)?;
+    let data_home = Path::new(root)
+        .join(".ovonas/runtime")
+        .join(uid.to_string());
+    ensure_user_dir(&data_home.join("containers"), uid, gid, privileged)?;
+    Ok(())
+}
+
+fn ensure_default_containers_dir(user: &PreparedUser) -> Result<PathBuf, Problem> {
+    let dir = user.home.join(".local/share/containers");
+    ensure_user_dir(&dir, user.uid, user.gid, user.privileged)?;
+    Ok(dir)
+}
+
+fn detect_storage_driver(storage: &Path) -> &'static str {
+    if storage.join("vfs").is_dir() || storage.join("vfs-images").is_dir() {
+        "vfs"
+    } else {
+        "overlay"
+    }
+}
+
+fn write_storage_conf(user: &PreparedUser, graphroot: &Path, driver: &str) -> Result<(), Problem> {
+    if !matches!(driver, "overlay" | "vfs") {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "不支持的 Podman 存储驱动",
+        ));
+    }
+    let graphroot = graphroot
+        .to_str()
+        .ok_or_else(|| Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "存储路径包含非法字符"))?;
+    let dir = user.home.join(".config/containers");
+    ensure_user_dir(&dir, user.uid, user.gid, user.privileged)?;
+    let content = format!(
+        "# 由 ovoNAS 管理：当前用户的 Podman 数据存储位置\n[storage]\ndriver = \"{driver}\"\ngraphroot = \"{graphroot}\"\n"
+    );
+    write_user_file(user, &dir.join("storage.conf"), &content, 0o600)
+}
+
+fn remove_storage_conf(user: &PreparedUser) -> Result<(), Problem> {
+    let path = user.home.join(".config/containers/storage.conf");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "storage.conf 必须是普通文件（拒绝符号链接/目录）",
+                )
+                .with_detail(path.display().to_string()));
+            }
+            std::fs::remove_file(&path).map_err(|error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "移除 storage.conf 失败")
+                    .with_detail(format!("{}: {error}", path.display()))
+            })?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取 storage.conf 失败")
+                .with_detail(format!("{}: {error}", path.display())),
+        ),
     }
 }
 
@@ -909,6 +1447,23 @@ pub async fn status(executor: &dyn CommandExecutor, user: &PreparedUser) -> Runt
                     &detail
                 }
             )),
+            checked_at,
+        };
+    }
+
+    if let Some(error) = user.storage_error() {
+        return RuntimeStatus {
+            runtime: Some("podman".to_owned()),
+            installed: true,
+            running: false,
+            mode: Some("rootless".to_owned()),
+            user: Some(user.host_username.clone()),
+            uid: Some(user.uid),
+            version: Some(version_text),
+            compose: None,
+            socket_path: None,
+            storage_path: Some(user.storage_path().display().to_string()),
+            message: Some(format!("运行时存储位置不可用：{error}")),
             checked_at,
         };
     }
@@ -1260,6 +1815,23 @@ pub async fn remove_all_containers(
 
 /// 删除某 UID 的用户态状态目录与运行时目录（拒绝符号链接）。
 pub fn remove_user_state(settings: &RuntimeSettings, uid: u32) -> Result<(), Problem> {
+    // 清理偏好与所选存储空间下的用户数据（仅在确认仍挂载且路径安全时删除）。
+    let prefs_path = settings.state_dir.join("prefs").join(format!("{uid}.json"));
+    let prefs = read_stored_prefs_file(&prefs_path)?;
+    if let Some(root) = prefs.as_ref().and_then(|p| p.storage_pool_root.as_deref())
+        && is_mount_point(root)
+    {
+        let root_path = Path::new(root);
+        let ovonas = root_path.join(".ovonas");
+        let runtime = ovonas.join("runtime");
+        let user_dir = runtime.join(uid.to_string());
+        if is_real_dir(&ovonas)? && is_real_dir(&runtime)? && is_real_dir(&user_dir)? {
+            let _ = std::fs::remove_dir_all(&user_dir);
+        }
+    }
+    if prefs.is_some() {
+        let _ = std::fs::remove_file(&prefs_path);
+    }
     for base in [&settings.state_dir, &settings.run_dir] {
         let path = base.join(uid.to_string());
         match std::fs::symlink_metadata(&path) {
@@ -2411,6 +2983,7 @@ mod tests {
             runtime_dir: PathBuf::from(runtime_dir),
             prefs: StoredPrefs::default(),
             privileged: false,
+            storage_error: None,
         }
     }
 
@@ -2622,5 +3195,34 @@ mod tests {
         let link = dir.path().join("subuid");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(ensure_subid_file(&link, "alice").is_err());
+    }
+
+    #[test]
+    fn storage_mount_path_validation_rejects_system_and_relative() {
+        assert_eq!(
+            validate_storage_mount_path("/mnt/data").expect("合法挂载点"),
+            "/mnt/data"
+        );
+        for bad in [
+            "",
+            "/",
+            "/mnt/data/",
+            "/mnt/../etc",
+            "/etc/ovonas",
+            "/var/lib/ovonas",
+            "/proc",
+            "relative/path",
+            "/mnt/data with space",
+        ] {
+            assert!(validate_storage_mount_path(bad).is_err(), "{bad} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn storage_driver_detection_matches_existing_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(detect_storage_driver(dir.path()), "overlay");
+        std::fs::create_dir(dir.path().join("vfs")).expect("mkdir");
+        assert_eq!(detect_storage_driver(dir.path()), "vfs");
     }
 }

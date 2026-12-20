@@ -205,6 +205,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::RuntimePreferencesSetService(params) => {
             runtime_preferences_set_service(&state, params, request_id).await
         }
+        RpcRequest::RuntimePreferencesSetStorage(params) => {
+            runtime_preferences_set_storage(&state, params, request_id).await
+        }
         RpcRequest::RuntimeAutostart(params) => runtime_autostart(&state, params, request_id).await,
         RpcRequest::StorageListDevices(params) => {
             list_storage_devices(&state, params, request_id).await
@@ -770,12 +773,37 @@ fn prepare_runtime_user(
     }
 }
 
+fn prepare_runtime_user_lenient(
+    state: &HelperState,
+    user_id: i64,
+    request_id: RequestId,
+    method: &str,
+) -> Result<crate::runtime::PreparedUser, Problem> {
+    match state.runtime.prepare_lenient(&state.identity, user_id) {
+        Ok(user) => Ok(user),
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Denied,
+                Some(serde_json::json!({
+                    "user_id": user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
 async fn get_runtime_status(
     state: &HelperState,
     params: ovonas_common::rpc::GetRuntimeStatusParams,
     request_id: RequestId,
 ) -> Result<RpcResult, Problem> {
-    let user = prepare_runtime_user(state, params.user_id, request_id, "get_runtime_status")?;
+    let user =
+        prepare_runtime_user_lenient(state, params.user_id, request_id, "get_runtime_status")?;
     let status = crate::runtime::status(state.executor.as_ref(), &user).await;
     audit_rpc(
         state,
@@ -1696,7 +1724,7 @@ async fn runtime_preferences_set_service(
 ) -> Result<RpcResult, Problem> {
     use ovonas_common::rpc::{OperationKind, runtime_settings_digest};
     let method = "runtime_preferences_set_service";
-    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let user = prepare_runtime_user_lenient(state, params.user_id, request_id, method)?;
     let digest = runtime_settings_digest("service");
     verify_runtime_ticket(
         state,
@@ -1708,7 +1736,7 @@ async fn runtime_preferences_set_service(
         &digest,
         serde_json::json!({ "user_id": params.user_id, "section": "service" }),
     )?;
-    if !params.service_enabled && user.is_service_enabled() {
+    if !params.service_enabled && user.is_service_enabled() && user.storage_error().is_none() {
         if let Err(problem) =
             crate::runtime::stop_all_containers(state.executor.as_ref(), &user).await
         {
@@ -1741,6 +1769,68 @@ async fn runtime_preferences_set_service(
                     "user_id": params.user_id,
                     "service_enabled": params.service_enabled,
                     "auto_start": params.auto_start,
+                })),
+            );
+            Ok(RpcResult::RuntimePreferences(prefs))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_preferences_set_storage(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimePreferencesSetStorageParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, runtime_storage_digest};
+    let method = "runtime_preferences_set_storage";
+    let digest = runtime_storage_digest(params.storage_pool_id.as_deref());
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        &digest,
+        serde_json::json!({
+            "user_id": params.user_id,
+            "section": "storage",
+            "storage_pool_id": params.storage_pool_id,
+        }),
+    )?;
+    match state
+        .runtime
+        .update_storage(
+            state.executor.as_ref(),
+            &state.identity,
+            params.user_id,
+            params.storage_pool_id,
+            params.mount_path,
+        )
+        .await
+    {
+        Ok(prefs) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "storage_pool_id": prefs.storage_pool_id,
                 })),
             );
             Ok(RpcResult::RuntimePreferences(prefs))
@@ -2546,14 +2636,18 @@ async fn linux_user_delete(
         .iter()
         .any(|path| std::fs::symlink_metadata(path).is_ok());
         if has_runtime_state {
-            let prepared = state.runtime.prepare(&state.identity, params.user_id)?;
+            let prepared = state
+                .runtime
+                .prepare_lenient(&state.identity, params.user_id)?;
             if prepared.uid != params.uid {
                 return Err(Problem::new(
                     codes::CONFLICT,
                     "用户态运行时映射 UID 与待删除用户不一致",
                 ));
             }
-            crate::runtime::remove_all_containers(state.executor.as_ref(), &prepared).await?;
+            if prepared.storage_error().is_none() {
+                crate::runtime::remove_all_containers(state.executor.as_ref(), &prepared).await?;
+            }
             crate::runtime::remove_user_state(&state.runtime, params.uid)?;
         }
         // rootless Podman 会留下 pause 进程；userdel 会因该进程占用 UID 失败。

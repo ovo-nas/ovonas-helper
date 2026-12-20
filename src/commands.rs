@@ -58,6 +58,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "exportfs",
     "podman",
     "podman-compose",
+    "cp",
     "sfdisk",
     // 内部伪命令：由 Rust 直接对块设备写零（不调用外部 dd）。
     "ovonas-zerofill",
@@ -188,6 +189,7 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "groupdel" => validate_groupdel(&spec.args),
         "podman" => validate_podman(&spec.args),
         "podman-compose" => validate_podman_compose(&spec.args),
+        "cp" => validate_cp(&spec.args),
         "sfdisk" => validate_sfdisk(spec),
         "ovonas-zerofill" => validate_zerofill(&spec.args),
         "btrfs" => validate_btrfs(&spec.args),
@@ -1517,6 +1519,37 @@ fn validate_podman_run(rest: &[&str]) -> Result<(), Problem> {
     Err(rejected("podman run 缺少镜像引用"))
 }
 
+fn validate_cp(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["-a", "--", source, destination] = args.as_slice() {
+        for path in [source, destination] {
+            if path.is_empty()
+                || path.len() > 4096
+                || !path.starts_with('/')
+                || path.contains("..")
+                || path
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\0')
+            {
+                return Err(rejected(
+                    "cp 只允许 `cp -a -- <绝对源路径> <绝对目标路径>`（不含 .. 或空白）",
+                ));
+            }
+            for prefix in [
+                "/proc", "/sys", "/dev", "/boot", "/etc", "/usr", "/bin", "/sbin", "/lib",
+                "/lib64", "/run", "/root",
+            ] {
+                if *path == prefix || path.starts_with(&format!("{prefix}/")) {
+                    return Err(rejected(format!(
+                        "cp 路径不得落在系统位置 {prefix}：{path}"
+                    )));
+                }
+            }
+        }
+        return Ok(());
+    }
+    Err(rejected("cp 只允许固定模板 `cp -a -- <源目录> <目标目录>`"))
+}
 fn validate_podman_compose(args: &[String]) -> Result<(), Problem> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args == ["--version"] {
@@ -1624,7 +1657,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 24);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 25);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),

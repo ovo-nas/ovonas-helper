@@ -50,6 +50,7 @@ const SESSION_PER_USER_MAX: usize = 16;
 const DEFAULT_LIMIT: u32 = 1000;
 const MAX_LIMIT: u32 = 5000;
 const TRASH_DIR: &str = ".ovonas-trash";
+const RUNTIME_INTERNAL_DIR: &str = ".ovonas";
 /// 进程内路径锁：短操作通过全局互斥串行化；上传会话以 lease 形式占住目标路径，
 /// 防止并发覆盖、重命名或删除正在写入的文件（ADR-0011）。
 fn op_guard() -> MutexGuard<'static, ()> {
@@ -525,6 +526,12 @@ fn relative_components(path: &str) -> Result<Vec<String>, Problem> {
                 "回收站是内部目录，请通过回收站功能访问",
             ));
         }
+        if parts.is_empty() && part == RUNTIME_INTERNAL_DIR {
+            return Err(Problem::new(
+                codes::FORBIDDEN,
+                "运行时存储目录是内部目录，不通过文件管理访问",
+            ));
+        }
         if part.len() > 255 {
             return Err(Problem::new(codes::FILE_PATH_INVALID, "单个路径组件过长"));
         }
@@ -685,7 +692,7 @@ pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
             continue;
         }
         // 池根的回收站与文件系统恢复目录是内部实现，不通过文件浏览器/WebDAV/FTP 暴露。
-        if at_root && (name == TRASH_DIR || name == "lost+found") {
+        if at_root && (name == TRASH_DIR || name == RUNTIME_INTERNAL_DIR || name == "lost+found") {
             continue;
         }
         let stat = match stat_at(&directory, &name) {
@@ -743,6 +750,12 @@ pub fn mkdir(params: FileMkdirParams) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
     let name = single_component(&params.name)?;
     let parents = relative_components(&params.parent)?;
+    if parents.is_empty() && name == RUNTIME_INTERNAL_DIR {
+        return Err(Problem::new(
+            codes::FORBIDDEN,
+            "运行时存储目录是内部保留名称",
+        ));
+    }
     let _op = op_guard();
     let target = if params.parent.trim_matches('/').is_empty() {
         name.clone()
@@ -1818,6 +1831,8 @@ mod tests {
             vec!["media", "movies"]
         );
         assert!(relative_components("").expect("root").is_empty());
+        assert!(relative_components(".ovonas").is_err());
+        assert!(relative_components(".ovonas/runtime/1000").is_err());
     }
 
     #[test]

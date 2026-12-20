@@ -162,13 +162,23 @@ fn render(settings: &SmbSettings, shares: &[SmbShareSpec]) -> Result<String, Pro
     ));
     out.push_str("   server string = ovoNAS\n");
     out.push_str("   map to guest = Bad User\n");
+    out.push_str("   load printers = no\n");
+    out.push_str("   disable spoolss = yes\n");
     out.push('\n');
+    // 宿主 smb.conf 可能带有 Samba 默认 [homes]/[printers]/[print$]；
+    // ovoNAS 只应暴露自己管理的共享，必须显式禁用这些默认虚拟共享。
+    for name in ["homes", "printers", "print$"] {
+        out.push_str(&format!("[{name}]\n"));
+        out.push_str("   available = no\n");
+        out.push_str("   browseable = no\n\n");
+    }
 
     for share in shares {
         let name = sanitize_token(&share.name)?;
         let path = sanitize_path(&share.path)?;
         out.push_str(&format!("[{name}]\n"));
         out.push_str(&format!("   path = {path}\n"));
+        out.push_str("   available = yes\n");
         out.push_str("   browseable = yes\n");
         out.push_str(&format!(
             "   read only = {}\n",
@@ -267,6 +277,10 @@ mod tests {
         assert!(text.contains("path = /srv/ovonas-data/media"));
         assert!(text.contains("valid users = __ovonas_no_access__"));
         assert!(text.contains("invalid users = *"));
+        assert!(text.contains("[homes]\n   available = no"));
+        assert!(text.contains("[printers]\n   available = no"));
+        assert!(text.contains("[print$]\n   available = no"));
+        assert!(text.contains("[media]\n   path = /srv/ovonas-data/media\n   available = yes"));
     }
 
     #[test]

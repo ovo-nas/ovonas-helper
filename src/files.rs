@@ -154,6 +154,7 @@ fn release_lease(key: &str) {
 }
 
 const UPLOAD_PREFIX: &str = ".ovonas-upload-";
+const PURGE_PREFIX: &str = ".ovonas-purge-";
 
 /// 文件传输会话表。会话只存在于 Helper 进程内，重启即失效。
 #[derive(Default)]
@@ -532,6 +533,12 @@ fn relative_components(path: &str) -> Result<Vec<String>, Problem> {
                 "运行时存储目录是内部目录，不通过文件管理访问",
             ));
         }
+        if part.starts_with(UPLOAD_PREFIX) || part.starts_with(PURGE_PREFIX) {
+            return Err(Problem::new(
+                codes::FORBIDDEN,
+                "内部临时文件不通过文件管理访问",
+            ));
+        }
         if part.len() > 255 {
             return Err(Problem::new(codes::FILE_PATH_INVALID, "单个路径组件过长"));
         }
@@ -549,6 +556,15 @@ fn single_component(name: &str) -> Result<String, Problem> {
     }
     if name.len() > 255 {
         return Err(Problem::new(codes::FILE_PATH_INVALID, "名称过长"));
+    }
+    if name.starts_with(UPLOAD_PREFIX)
+        || name.starts_with(PURGE_PREFIX)
+        || name == RUNTIME_INTERNAL_DIR
+    {
+        return Err(Problem::new(
+            codes::FORBIDDEN,
+            "该名称是内部保留名称，请换一个名称",
+        ));
     }
     Ok(name.to_owned())
 }
@@ -693,6 +709,10 @@ pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
         }
         // 池根的回收站与文件系统恢复目录是内部实现，不通过文件浏览器/WebDAV/FTP 暴露。
         if at_root && (name == TRASH_DIR || name == RUNTIME_INTERNAL_DIR || name == "lost+found") {
+            continue;
+        }
+        // 上传/永久删除的内部暂存文件可能因 Helper 重启而残留，不向用户展示。
+        if name.starts_with(UPLOAD_PREFIX) || name.starts_with(PURGE_PREFIX) {
             continue;
         }
         let stat = match stat_at(&directory, &name) {
@@ -1409,7 +1429,7 @@ pub fn purge_batch(params: FilePurgeBatchParams) -> Result<FileOperationResult, 
             let _guard = CredentialGuard::enter(&params.identity)?;
             let root = open_root(&item.mount_path)?;
             let (parent, original_name) = open_parent(&root, &components)?;
-            let temp_name = format!(".ovonas-purge-{}", uuid::Uuid::new_v4().simple());
+            let temp_name = format!("{PURGE_PREFIX}{}", uuid::Uuid::new_v4().simple());
             rustix::fs::renameat_with(
                 parent.as_fd(),
                 original_name.as_str(),
@@ -1832,6 +1852,8 @@ mod tests {
         );
         assert!(relative_components("").expect("root").is_empty());
         assert!(relative_components(".ovonas").is_err());
+        assert!(relative_components(".ovonas-upload-abc").is_err());
+        assert!(relative_components("media/.ovonas-purge-abc").is_err());
         assert!(relative_components(".ovonas/runtime/1000").is_err());
     }
 

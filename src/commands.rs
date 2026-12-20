@@ -1248,6 +1248,169 @@ impl CommandExecutor for RecordingExecutor {
     }
 }
 
+fn ensure_no_control(value: &str, max_len: usize, label: &str) -> Result<(), Problem> {
+    if value.is_empty() || value.len() > max_len {
+        return Err(rejected(format!("{label} 长度不合法（1..={max_len}）")));
+    }
+    if value.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err(rejected(format!("{label} 包含控制字符")));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_container_name(name: &str) -> Result<(), Problem> {
+    ensure_no_control(name, 64, "容器名")?;
+    let mut chars = name.chars();
+    let first_ok = chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric());
+    let rest_ok = chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+    if !first_ok || !rest_ok {
+        return Err(rejected("容器名只能包含字母数字与 _ . -，且不能以符号开头"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image_ref(image: &str) -> Result<(), Problem> {
+    ensure_no_control(image, 255, "镜像引用")?;
+    if image.starts_with('-')
+        || !image
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | ':' | '@'))
+    {
+        return Err(rejected(
+            "镜像引用只能包含字母数字与 . _ - / : @，且不能以 - 开头",
+        ));
+    }
+    if image.contains("..") {
+        return Err(rejected("镜像引用不允许包含 .."));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_project_name(name: &str) -> Result<(), Problem> {
+    ensure_no_control(name, 32, "项目名")?;
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+    let rest_ok =
+        chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'));
+    if !first_ok || !rest_ok {
+        return Err(rejected(
+            "项目名只允许小写字母/数字开头，及小写字母、数字、_、-",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_network_name(name: &str) -> Result<(), Problem> {
+    validate_container_name(name)
+        .map_err(|_| rejected("网络名只允许字母数字与 _ . -，且不能以符号开头"))
+}
+
+pub(crate) fn validate_port_spec(spec: &str) -> Result<(), Problem> {
+    ensure_no_control(spec, 64, "端口映射")?;
+    let (mapping, proto) = match spec.split_once('/') {
+        Some((mapping, proto)) => (mapping, proto),
+        None => (spec, "tcp"),
+    };
+    if !matches!(proto, "tcp" | "udp") {
+        return Err(rejected("端口协议只允许 tcp/udp"));
+    }
+    let Some((host, container)) = mapping.split_once(':') else {
+        return Err(rejected("端口映射必须为 宿主端口:容器端口[/tcp|udp]"));
+    };
+    let host: u16 = host.parse().map_err(|_| rejected("宿主端口必须是数字"))?;
+    let container: u16 = container
+        .parse()
+        .map_err(|_| rejected("容器端口必须是数字"))?;
+    if host < 1024 || container == 0 {
+        return Err(rejected(
+            "用户态 Podman 的宿主端口必须在 1024..=65535，容器端口 1..=65535",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_env_spec(spec: &str) -> Result<(), Problem> {
+    ensure_no_control(spec, 1024, "环境变量")?;
+    let Some((key, value)) = spec.split_once('=') else {
+        return Err(rejected("环境变量必须为 KEY=VALUE"));
+    };
+    let mut chars = key.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+    let rest_ok = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if !first_ok || !rest_ok {
+        return Err(rejected(format!("环境变量名不合法：{key}")));
+    }
+    if value.len() > 900 || value.chars().any(|ch| ch.is_control()) {
+        return Err(rejected(format!("环境变量值过长或含控制字符：{key}")));
+    }
+    Ok(())
+}
+
+fn forbidden_mount_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("docker.sock") || lower.contains("podman.sock") {
+        return true;
+    }
+    let path = source
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let blocked = [
+        "etc", "proc", "sys", "dev", "run", "boot", "root", "usr", "bin", "sbin", "lib", "lib64",
+        "var",
+    ];
+    let Some(first) = path.first() else {
+        return source == "/";
+    };
+    if *first == "var" {
+        // /var/lib/ovonas* 与 /var/log/ovonas 属于控制面，禁止挂进容器
+        return path.len() >= 2 && (path[1] == "lib" || path[1] == "log" || path[1] == "run");
+    }
+    blocked.contains(first)
+}
+
+pub(crate) fn validate_volume_spec(spec: &str) -> Result<(), Problem> {
+    ensure_no_control(spec, 512, "挂载参数")?;
+    if spec.contains("..") {
+        return Err(rejected("挂载路径不允许包含 .."));
+    }
+    let parts: Vec<&str> = spec.split(':').collect();
+    let (source, dest) = match parts.as_slice() {
+        [source, dest] => (*source, *dest),
+        [source, dest, mode] if matches!(*mode, "ro" | "rw") => (*source, *dest),
+        _ => return Err(rejected("卷挂载必须为 源:目标[:ro|rw]")),
+    };
+    if source.is_empty() || !dest.starts_with('/') || dest == "/" {
+        return Err(rejected("卷源不能为空，容器目标必须是绝对路径且不能为 /"));
+    }
+    if source.starts_with('/') {
+        if forbidden_mount_source(source) {
+            return Err(rejected("禁止挂载宿主机系统/控制面路径或运行时 socket"));
+        }
+    } else {
+        validate_container_name(source).map_err(|_| rejected("命名卷名称不合法"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_restart_policy(policy: &str) -> Result<(), Problem> {
+    if matches!(policy, "no" | "on-failure" | "always" | "unless-stopped") {
+        Ok(())
+    } else {
+        Err(rejected(
+            "重启策略只允许 no/on-failure/always/unless-stopped",
+        ))
+    }
+}
+
+pub(crate) fn validate_command_arg(arg: &str) -> Result<(), Problem> {
+    ensure_no_control(arg, 512, "容器命令参数")
+}
+
 fn validate_container_id_arg(arg: &str) -> Result<(), Problem> {
     if !ovonas_common::rpc::is_valid_container_id(arg) {
         return Err(rejected("容器 ID 必须是 64 位小写十六进制"));
@@ -1262,29 +1425,124 @@ fn validate_podman(args: &[String]) -> Result<(), Problem> {
         &["info", "--format", "{{.Host.Security.Rootless}}"],
         &["ps", "-a", "--format", "json"],
         &["images", "--format", "json"],
+        &["stats", "--no-stream", "--format", "json"],
+        &["network", "ls", "--format", "json"],
+        &["stop", "--all", "--time", "2"],
     ];
     if allowed.iter().any(|candidate| args == *candidate) {
         return Ok(());
+    }
+    if let ["pull", image] = args.as_slice() {
+        return validate_image_ref(image);
+    }
+    if let ["network", "create", name] | ["network", "rm", name] = args.as_slice() {
+        return validate_network_name(name);
     }
     let container_id = match args.as_slice() {
         ["start", id] | ["rm", id] | ["rm", "--force", id] | ["rmi", id] => *id,
         ["stop", "--time", "10", id] | ["restart", "--time", "10", id] => *id,
         ["logs", "--tail", "200", id] => *id,
+        ["run", rest @ ..] => return validate_podman_run(rest),
         _ => {
             return Err(rejected(
-                "podman 只允许固定模板：version / info / ps / images / logs / start / stop / restart / rm / rmi",
+                "podman 只允许固定模板或受控 run/pull/network 模板",
             ));
         }
     };
     validate_container_id_arg(container_id)
 }
 
+fn next_run_arg<'a>(tail: &'a [&'a str], label: &str) -> Result<(&'a str, &'a [&'a str]), Problem> {
+    tail.split_first()
+        .map(|(value, rest)| (*value, rest))
+        .ok_or_else(|| rejected(format!("{label} 缺少参数")))
+}
+
+fn validate_podman_run(rest: &[&str]) -> Result<(), Problem> {
+    let Some((first, mut tokens)) = rest.split_first() else {
+        return Err(rejected("podman run 缺少 -d"));
+    };
+    if *first != "-d" {
+        return Err(rejected("podman run 必须使用固定 -d 模式"));
+    }
+    while let Some((flag, tail)) = tokens.split_first() {
+        match *flag {
+            "--name" => {
+                let (value, tail) = next_run_arg(tail, "--name")?;
+                validate_container_name(value)?;
+                tokens = tail;
+            }
+            "--label" => {
+                let (value, tail) = next_run_arg(tail, "--label")?;
+                if !matches!(value, "ovonas.managed=true" | "ovonas.autostart=true") {
+                    return Err(rejected("podman run 只允许 ovoNAS 固定标签"));
+                }
+                tokens = tail;
+            }
+            "--restart" => {
+                let (value, tail) = next_run_arg(tail, "--restart")?;
+                validate_restart_policy(value)?;
+                tokens = tail;
+            }
+            "-p" => {
+                let (value, tail) = next_run_arg(tail, "-p")?;
+                validate_port_spec(value)?;
+                tokens = tail;
+            }
+            "-e" => {
+                let (value, tail) = next_run_arg(tail, "-e")?;
+                validate_env_spec(value)?;
+                tokens = tail;
+            }
+            "-v" => {
+                let (value, tail) = next_run_arg(tail, "-v")?;
+                validate_volume_spec(value)?;
+                tokens = tail;
+            }
+            value if value.starts_with('-') => {
+                return Err(rejected(format!("podman run 不允许的参数：{value}")));
+            }
+            image => {
+                validate_image_ref(image)?;
+                if tail.len() > 64 {
+                    return Err(rejected("容器命令参数过多"));
+                }
+                for arg in tail {
+                    validate_command_arg(arg)?;
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err(rejected("podman run 缺少镜像引用"))
+}
+
 fn validate_podman_compose(args: &[String]) -> Result<(), Problem> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args == ["--version"] {
-        Ok(())
-    } else {
-        Err(rejected("podman-compose 只允许 --version 只读探针"))
+        return Ok(());
+    }
+    let allowed: &[&[&str]] = &[
+        &["up", "-d"],
+        &["start"],
+        &["stop"],
+        &["restart"],
+        &["down"],
+    ];
+    match args.as_slice() {
+        ["-p", project, "-f", "compose.yaml", tail @ ..] => {
+            validate_project_name(project)?;
+            if allowed.contains(&tail) {
+                Ok(())
+            } else {
+                Err(rejected(
+                    "podman-compose 只允许受控项目动作 up -d/start/stop/restart/down",
+                ))
+            }
+        }
+        _ => Err(rejected(
+            "podman-compose 只允许 --version 或 `-p <项目> -f compose.yaml <动作>` 模板",
+        )),
     }
 }
 
@@ -1470,7 +1728,7 @@ mod tests {
         }
         for args in [
             vec!["exec", id.as_str()],
-            vec!["run", "--privileged", "alpine"],
+            vec!["run", "-d", "--privileged", "alpine"],
             vec!["start", "short-id"],
             vec!["start", "../evil"],
             vec!["rm", "-f", id.as_str()],
@@ -1480,7 +1738,58 @@ mod tests {
             assert!(validate_podman(&owned).is_err(), "{args:?} 必须被拒绝");
         }
         assert!(validate_podman_compose(&["--version".into()]).is_ok());
+        assert!(
+            validate_podman_compose(&[
+                "-p".into(),
+                "demo".into(),
+                "-f".into(),
+                "compose.yaml".into(),
+                "up".into(),
+                "-d".into()
+            ])
+            .is_ok()
+        );
         assert!(validate_podman_compose(&["up".into(), "-d".into()]).is_err());
+        let run_ok: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            "demo",
+            "--label",
+            "ovonas.managed=true",
+            "--label",
+            "ovonas.autostart=true",
+            "--restart",
+            "always",
+            "-p",
+            "8080:80/tcp",
+            "-e",
+            "A=B",
+            "-v",
+            "data:/data:ro",
+            "nginx:latest",
+            "/bin/sh",
+            "-c",
+            "echo hi",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(
+            validate_podman(&run_ok).is_ok(),
+            "{:?}",
+            validate_podman(&run_ok)
+        );
+        for bad in [
+            vec!["run", "-d", "--name", "demo", "--privileged", "alpine"],
+            vec!["run", "-d", "-p", "80:80", "alpine"],
+            vec!["run", "-d", "-v", "/etc:/host", "alpine"],
+            vec!["run", "-d", "-v", "/var/lib/ovonas:/x", "alpine"],
+            vec!["pull", "-f"],
+        ] {
+            let owned: Vec<String> = bad.iter().map(|v| (*v).to_owned()).collect();
+            assert!(validate_podman(&owned).is_err(), "{bad:?} 必须被拒绝");
+        }
     }
 
     #[test]

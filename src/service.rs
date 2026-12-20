@@ -175,6 +175,37 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::RuntimeImageRemove(params) => {
             runtime_image_remove(&state, params, request_id).await
         }
+        RpcRequest::RuntimeContainerCreate(params) => {
+            runtime_container_create(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeImagePull(params) => {
+            runtime_image_pull(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeComposeList(params) => {
+            runtime_compose_list(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeComposeAction(params) => {
+            runtime_compose_action(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeNetworkList(params) => {
+            runtime_network_list(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeNetworkAction(params) => {
+            runtime_network_action(&state, params, request_id).await
+        }
+        RpcRequest::RuntimePreferencesGet(params) => {
+            runtime_preferences_get(&state, params, request_id).await
+        }
+        RpcRequest::RuntimePreferencesSetMirrors(params) => {
+            runtime_preferences_set_mirrors(&state, params, request_id).await
+        }
+        RpcRequest::RuntimePreferencesSetProxy(params) => {
+            runtime_preferences_set_proxy(&state, params, request_id).await
+        }
+        RpcRequest::RuntimePreferencesSetService(params) => {
+            runtime_preferences_set_service(&state, params, request_id).await
+        }
+        RpcRequest::RuntimeAutostart(params) => runtime_autostart(&state, params, request_id).await,
         RpcRequest::StorageListDevices(params) => {
             list_storage_devices(&state, params, request_id).await
         }
@@ -903,6 +934,26 @@ async fn container_action(
         return Err(problem);
     }
 
+    if matches!(
+        params.action,
+        ovonas_common::rpc::ContainerAction::Start | ovonas_common::rpc::ContainerAction::Restart
+    ) && let Err(problem) = user.ensure_service_enabled()
+    {
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(serde_json::json!({
+                "user_id": params.user_id,
+                "container_id": params.container_id,
+                "action": params.action.as_str(),
+                "code": problem.code,
+            })),
+        );
+        return Err(problem);
+    }
+
     // 票据绑定动作与容器 ID；Helper 独立重建目标/摘要，拒绝 Core 或客户端篡改字段。
     let expected_op = params.action.operation_kind();
     let target = container_action_target(&container.id);
@@ -1159,6 +1210,586 @@ async fn runtime_image_remove(
                 Some(serde_json::json!({
                     "user_id": params.user_id,
                     "image_id": params.image_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_runtime_ticket(
+    state: &HelperState,
+    request_id: RequestId,
+    method: &str,
+    ticket: &TicketUse,
+    op: OperationKind,
+    target: &str,
+    digest: &str,
+    detail: serde_json::Value,
+) -> Result<(), Problem> {
+    if ticket.op != op || ticket.target != target || ticket.operation_digest != digest {
+        let problem = Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "票据的目标、操作或摘要与请求不一致",
+        );
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(detail),
+        );
+        return Err(problem);
+    }
+    if let Err(error) =
+        state
+            .tickets
+            .verify_and_consume(&ticket.token, op, target, digest, Utc::now())
+    {
+        let problem = Problem::from(error);
+        let mut detail = detail;
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("code".to_owned(), serde_json::json!(problem.code));
+        }
+        audit_rpc(
+            state,
+            request_id,
+            method,
+            AuditOutcome::Denied,
+            Some(detail),
+        );
+        return Err(problem);
+    }
+    Ok(())
+}
+
+async fn runtime_container_create(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeContainerCreateParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, container_create_digest};
+    let method = "runtime_container_create";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let digest = container_create_digest(
+        &params.name,
+        &params.image,
+        &params.ports,
+        &params.env,
+        &params.volumes,
+        &params.command,
+        &params.restart,
+        params.autostart,
+    );
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::ContainerCreate,
+        &params.name,
+        &digest,
+        serde_json::json!({
+            "user_id": params.user_id,
+            "name": params.name,
+            "image": params.image,
+        }),
+    )?;
+    match crate::runtime::create_container(state.executor.as_ref(), &user, &params).await {
+        Ok(created) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "name": created.name,
+                    "id": created.id,
+                })),
+            );
+            Ok(RpcResult::RuntimeContainerCreated(created))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "name": params.name,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_image_pull(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeImagePullParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, image_pull_digest};
+    let method = "runtime_image_pull";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let digest = image_pull_digest(&params.image);
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::ImagePull,
+        &params.image,
+        &digest,
+        serde_json::json!({ "user_id": params.user_id, "image": params.image }),
+    )?;
+    match crate::runtime::pull_image(state.executor.as_ref(), &user, &params.image).await {
+        Ok(outcome) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "user_id": params.user_id, "image": params.image })),
+            );
+            Ok(RpcResult::RuntimeImagePulled(outcome))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "image": params.image,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_compose_list(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeComposeListParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let method = "runtime_compose_list";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    match crate::runtime::list_compose_projects(state.executor.as_ref(), &user).await {
+        Ok(list) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "count": list.items.len(),
+                })),
+            );
+            Ok(RpcResult::RuntimeComposeProjects(list))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_compose_action(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeComposeActionParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, compose_action_digest};
+    let method = "runtime_compose_action";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let digest = compose_action_digest(params.action, &params.project);
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::ComposeManage,
+        &params.project,
+        &digest,
+        serde_json::json!({
+            "user_id": params.user_id,
+            "project": params.project,
+            "action": params.action.as_str(),
+        }),
+    )?;
+    match crate::runtime::compose_action(
+        state.executor.as_ref(),
+        &user,
+        &params.project,
+        params.action,
+        params.compose.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "project": params.project,
+                    "action": params.action.as_str(),
+                })),
+            );
+            Ok(RpcResult::RuntimeComposeAction(outcome))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "project": params.project,
+                    "action": params.action.as_str(),
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_network_list(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeNetworkListParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let method = "runtime_network_list";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    match crate::runtime::list_networks(state.executor.as_ref(), &user).await {
+        Ok(list) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "count": list.items.len(),
+                })),
+            );
+            Ok(RpcResult::RuntimeNetworks(list))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_network_action(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeNetworkActionParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, network_action_digest};
+    let method = "runtime_network_action";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let digest = network_action_digest(params.action, &params.name);
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::NetworkManage,
+        &params.name,
+        &digest,
+        serde_json::json!({
+            "user_id": params.user_id,
+            "name": params.name,
+            "action": params.action.as_str(),
+        }),
+    )?;
+    match crate::runtime::network_action(
+        state.executor.as_ref(),
+        &user,
+        params.action,
+        &params.name,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "name": params.name,
+                    "action": params.action.as_str(),
+                })),
+            );
+            Ok(RpcResult::RuntimeNetworkAction(outcome))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "name": params.name,
+                    "action": params.action.as_str(),
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_preferences_get(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimePreferencesGetParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let prefs = state.runtime.preferences(&state.identity, params.user_id)?;
+    audit_rpc(
+        state,
+        request_id,
+        "runtime_preferences_get",
+        AuditOutcome::Success,
+        Some(serde_json::json!({ "user_id": params.user_id })),
+    );
+    Ok(RpcResult::RuntimePreferences(prefs))
+}
+
+async fn runtime_preferences_set_mirrors(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimePreferencesSetMirrorsParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, runtime_settings_digest};
+    let method = "runtime_preferences_set_mirrors";
+    let digest = runtime_settings_digest("mirrors");
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        &digest,
+        serde_json::json!({ "user_id": params.user_id, "section": "mirrors" }),
+    )?;
+    match state
+        .runtime
+        .update_mirrors(&state.identity, params.user_id, params.mirrors)
+    {
+        Ok(prefs) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "user_id": params.user_id })),
+            );
+            Ok(RpcResult::RuntimePreferences(prefs))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_preferences_set_proxy(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimePreferencesSetProxyParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, runtime_settings_digest};
+    let method = "runtime_preferences_set_proxy";
+    let digest = runtime_settings_digest("proxy");
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        &digest,
+        serde_json::json!({ "user_id": params.user_id, "section": "proxy" }),
+    )?;
+    match state
+        .runtime
+        .update_proxy(&state.identity, params.user_id, params.proxy)
+    {
+        Ok(prefs) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "user_id": params.user_id })),
+            );
+            Ok(RpcResult::RuntimePreferences(prefs))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_preferences_set_service(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimePreferencesSetServiceParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{OperationKind, runtime_settings_digest};
+    let method = "runtime_preferences_set_service";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let digest = runtime_settings_digest("service");
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        &digest,
+        serde_json::json!({ "user_id": params.user_id, "section": "service" }),
+    )?;
+    if !params.service_enabled && user.is_service_enabled() {
+        if let Err(problem) =
+            crate::runtime::stop_all_containers(state.executor.as_ref(), &user).await
+        {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            return Err(problem);
+        }
+    }
+    match state.runtime.update_service(
+        &state.identity,
+        params.user_id,
+        params.service_enabled,
+        params.auto_start,
+    ) {
+        Ok(prefs) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "service_enabled": params.service_enabled,
+                    "auto_start": params.auto_start,
+                })),
+            );
+            Ok(RpcResult::RuntimePreferences(prefs))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn runtime_autostart(
+    state: &HelperState,
+    params: ovonas_common::rpc::RuntimeAutostartParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    let method = "runtime_autostart";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    match crate::runtime::autostart_containers(state.executor.as_ref(), &user).await {
+        Ok(outcome) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "started": outcome.started,
+                })),
+            );
+            Ok(RpcResult::RuntimeAutostart(outcome))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
                     "code": problem.code,
                 })),
             );

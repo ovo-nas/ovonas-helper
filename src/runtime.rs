@@ -20,10 +20,15 @@ use nix::unistd::{Uid, User, getegid, geteuid};
 use ovonas_common::config::RuntimeConfig;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
-    ComposeStatus, ContainerAction, ContainerInfo, ContainerList, ContainerLogs, RuntimeImageInfo,
-    RuntimeImageList, RuntimeStatus, is_valid_container_id, is_valid_image_id,
+    AutostartOutcome, ComposeAction, ComposeOutcome, ComposeProject, ComposeProjectList,
+    ComposeStatus, ContainerAction, ContainerInfo, ContainerList, ContainerLogs, ContainerStats,
+    ImagePullOutcome, NetworkAction, NetworkOutcome, ProxySettingsInput, ProxySettingsView,
+    RuntimeContainerCreateParams, RuntimeContainerCreated, RuntimeImageInfo, RuntimeImageList,
+    RuntimeNetwork, RuntimeNetworkList, RuntimePreferences, RuntimeStatus, is_valid_container_id,
+    is_valid_image_id,
 };
 use ovonas_storage::CommandSpec;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::commands::{CommandContext, CommandExecutor, MAX_STREAM_OUTPUT_BYTES};
@@ -82,6 +87,120 @@ impl Default for RuntimeSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredProxy {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    server: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    no_proxy: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPrefs {
+    #[serde(default)]
+    mirrors: Vec<String>,
+    #[serde(default)]
+    proxy: StoredProxy,
+    #[serde(default = "default_true")]
+    service_enabled: bool,
+    #[serde(default)]
+    auto_start: bool,
+}
+
+impl Default for StoredPrefs {
+    fn default() -> Self {
+        Self {
+            mirrors: Vec::new(),
+            proxy: StoredProxy::default(),
+            service_enabled: true,
+            auto_start: false,
+        }
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+impl StoredPrefs {
+    fn proxy_url(&self) -> Option<String> {
+        if !self.proxy.enabled || self.proxy.server.trim().is_empty() {
+            return None;
+        }
+        let server = self.proxy.server.trim().trim_end_matches('/');
+        let (scheme, rest) = server.split_once("://")?;
+        if self.proxy.username.is_empty() {
+            return Some(format!("{scheme}://{rest}"));
+        }
+        Some(format!(
+            "{scheme}://{}:{}@{rest}",
+            percent_encode(&self.proxy.username),
+            percent_encode(&self.proxy.password)
+        ))
+    }
+
+    fn env(&self, registries_conf: Option<&Path>) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        if let Some(url) = self.proxy_url() {
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                env.push((key.to_owned(), url.clone()));
+            }
+            let no_proxy = self
+                .proxy
+                .no_proxy
+                .iter()
+                .map(|item| item.trim())
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !no_proxy.is_empty() {
+                env.push(("NO_PROXY".to_owned(), no_proxy.clone()));
+                env.push(("no_proxy".to_owned(), no_proxy));
+            }
+        }
+        if let Some(path) = registries_conf {
+            env.push((
+                "CONTAINERS_REGISTRIES_CONF".to_owned(),
+                path.display().to_string(),
+            ));
+        }
+        env
+    }
+
+    fn view(&self) -> RuntimePreferences {
+        RuntimePreferences {
+            mirrors: self.mirrors.clone(),
+            proxy: ProxySettingsView {
+                enabled: self.proxy.enabled,
+                server: self.proxy.server.clone(),
+                username: self.proxy.username.clone(),
+                has_password: !self.proxy.password.is_empty(),
+                no_proxy: self.proxy.no_proxy.clone(),
+            },
+            service_enabled: self.service_enabled,
+            auto_start: self.auto_start,
+        }
+    }
+}
+
 /// 已准备就绪的用户态执行身份。
 #[derive(Debug, Clone)]
 pub struct PreparedUser {
@@ -91,6 +210,8 @@ pub struct PreparedUser {
     pub gid: u32,
     pub home: PathBuf,
     pub runtime_dir: PathBuf,
+    prefs: StoredPrefs,
+    privileged: bool,
 }
 
 impl PreparedUser {
@@ -99,33 +220,58 @@ impl PreparedUser {
         self.home.join(".local/share/containers/storage")
     }
 
+    pub fn ensure_service_enabled(&self) -> Result<(), Problem> {
+        if self.prefs.service_enabled {
+            Ok(())
+        } else {
+            Err(Problem::new(
+                codes::RUNTIME_DISABLED,
+                "当前用户的容器管理服务已停用，请先在概览页启用",
+            ))
+        }
+    }
+
+    #[must_use]
+    pub fn auto_start_enabled(&self) -> bool {
+        self.prefs.auto_start
+    }
+
+    #[must_use]
+    pub fn is_service_enabled(&self) -> bool {
+        self.prefs.service_enabled
+    }
+
     /// 构造给受控执行器使用的用户上下文。
     #[must_use]
     pub fn context(&self, max_output: Option<usize>) -> CommandContext {
         let data_home = self.home.join(".local/share");
         let config_home = self.home.join(".config");
         let cache_home = self.home.join(".cache");
+        let registries = self.home.join(".config/ovonas/registries.conf");
+        let registries_conf = registries.is_file().then_some(registries);
+        let mut env = vec![
+            ("HOME".to_owned(), self.home.display().to_string()),
+            ("XDG_DATA_HOME".to_owned(), data_home.display().to_string()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                config_home.display().to_string(),
+            ),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                cache_home.display().to_string(),
+            ),
+            (
+                "XDG_RUNTIME_DIR".to_owned(),
+                self.runtime_dir.display().to_string(),
+            ),
+            ("USER".to_owned(), self.host_username.clone()),
+            ("LOGNAME".to_owned(), self.host_username.clone()),
+        ];
+        env.extend(self.prefs.env(registries_conf.as_deref()));
         CommandContext {
             uid: Some(self.uid),
             gid: Some(self.gid),
-            env: vec![
-                ("HOME".to_owned(), self.home.display().to_string()),
-                ("XDG_DATA_HOME".to_owned(), data_home.display().to_string()),
-                (
-                    "XDG_CONFIG_HOME".to_owned(),
-                    config_home.display().to_string(),
-                ),
-                (
-                    "XDG_CACHE_HOME".to_owned(),
-                    cache_home.display().to_string(),
-                ),
-                (
-                    "XDG_RUNTIME_DIR".to_owned(),
-                    self.runtime_dir.display().to_string(),
-                ),
-                ("USER".to_owned(), self.host_username.clone()),
-                ("LOGNAME".to_owned(), self.host_username.clone()),
-            ],
+            env,
             cwd: Some(self.home.clone()),
             max_output,
         }
@@ -204,6 +350,7 @@ impl RuntimeSettings {
             ensure_user_dir(&path, entry.uid, entry.gid, is_root)?;
         }
         ensure_user_dir(&runtime_dir, entry.uid, entry.gid, is_root)?;
+        let prefs = self.load_prefs(entry.uid)?;
 
         Ok(PreparedUser {
             user_id,
@@ -212,7 +359,239 @@ impl RuntimeSettings {
             gid: entry.gid,
             home,
             runtime_dir,
+            prefs,
+            privileged: is_root,
         })
+    }
+
+    fn prefs_path(&self, uid: u32) -> PathBuf {
+        self.state_dir.join("prefs").join(format!("{uid}.json"))
+    }
+
+    fn ensure_prefs_dir(&self) -> Result<(), Problem> {
+        let dir = self.state_dir.join("prefs");
+        ensure_root_dir(&self.state_dir)?;
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(Problem::new(
+                        codes::RUNTIME_ROOTLESS_SETUP,
+                        "偏好设置目录必须是普通目录",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dir).map_err(|error| {
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "创建偏好设置目录失败")
+                        .with_detail(error.to_string())
+                })?;
+            }
+            Err(error) => {
+                return Err(
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取偏好设置目录失败")
+                        .with_detail(error.to_string()),
+                );
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "设置偏好设置目录权限失败")
+                    .with_detail(error.to_string())
+            },
+        )?;
+        Ok(())
+    }
+
+    fn load_prefs(&self, uid: u32) -> Result<StoredPrefs, Problem> {
+        let path = self.prefs_path(uid);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(Problem::new(
+                        codes::RUNTIME_ROOTLESS_SETUP,
+                        "偏好设置文件必须是普通文件",
+                    )
+                    .with_detail(path.display().to_string()));
+                }
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).custom_flags(O_NOFOLLOW);
+                let mut file = options.open(&path).map_err(|error| {
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "打开偏好设置失败")
+                        .with_detail(error.to_string())
+                })?;
+                let mut text = String::new();
+                file.read_to_string(&mut text).map_err(|error| {
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取偏好设置失败")
+                        .with_detail(error.to_string())
+                })?;
+                serde_json::from_str(&text).map_err(|error| {
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "偏好设置文件损坏")
+                        .with_detail(error.to_string())
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(StoredPrefs::default())
+            }
+            Err(error) => Err(
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取偏好设置属性失败")
+                    .with_detail(error.to_string()),
+            ),
+        }
+    }
+
+    fn save_prefs(&self, uid: u32, prefs: &StoredPrefs) -> Result<(), Problem> {
+        self.ensure_prefs_dir()?;
+        let path = self.prefs_path(uid);
+        let text = serde_json::to_vec_pretty(prefs).map_err(|error| {
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "序列化偏好设置失败")
+                .with_detail(error.to_string())
+        })?;
+        let temp = path.with_file_name(format!(".{}.tmp.{}", uid, uuid::Uuid::new_v4().simple()));
+        let result = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true).mode(0o600);
+            let mut file = options.open(&temp)?;
+            file.write_all(&text)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(
+                Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "写入偏好设置失败")
+                    .with_detail(error.to_string()),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn preferences(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+    ) -> Result<RuntimePreferences, Problem> {
+        Ok(self.prepare(identity, user_id)?.prefs.view())
+    }
+
+    pub fn update_mirrors(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+        mirrors: Vec<String>,
+    ) -> Result<RuntimePreferences, Problem> {
+        let mut user = self.prepare(identity, user_id)?;
+        let mut normalized = Vec::new();
+        for raw in mirrors {
+            let value = raw.trim().trim_end_matches('/').to_owned();
+            if value.is_empty() {
+                continue;
+            }
+            if normalized.len() >= 10 {
+                return Err(Problem::new(codes::VALIDATION, "加速源最多 10 个"));
+            }
+            if value.len() > 512
+                || value
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+                || !(value.starts_with("http://") || value.starts_with("https://"))
+            {
+                return Err(Problem::new(
+                    codes::VALIDATION,
+                    "加速源 URL 必须是 http:// 或 https:// 且不含空白",
+                )
+                .with_detail(value));
+            }
+            normalized.push(value);
+        }
+        write_registries_conf(&user, &normalized)?;
+        user.prefs.mirrors = normalized;
+        self.save_prefs(user.uid, &user.prefs)?;
+        Ok(user.prefs.view())
+    }
+
+    pub fn update_proxy(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+        input: ProxySettingsInput,
+    ) -> Result<RuntimePreferences, Problem> {
+        let mut user = self.prepare(identity, user_id)?;
+        let server = input.server.trim().trim_end_matches('/').to_owned();
+        if input.enabled
+            && (server.is_empty()
+                || server.len() > 512
+                || server
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+                || !(server.starts_with("http://") || server.starts_with("https://")))
+        {
+            return Err(Problem::new(
+                codes::VALIDATION,
+                "代理服务器必须是 http:// 或 https:// 地址且不含空白",
+            ));
+        }
+        if input.username.len() > 256
+            || input.username.chars().any(|ch| ch.is_control())
+            || server.len() > 512
+            || server.chars().any(|ch| ch.is_control())
+        {
+            return Err(Problem::new(codes::VALIDATION, "代理配置包含非法字符"));
+        }
+        let mut no_proxy = Vec::new();
+        for item in input.no_proxy {
+            let value = item.trim().to_owned();
+            if value.is_empty() {
+                continue;
+            }
+            if no_proxy.len() >= 128
+                || value.len() > 255
+                || value
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(Problem::new(
+                    codes::VALIDATION,
+                    "不代理域名列表包含非法条目",
+                ));
+            }
+            no_proxy.push(value);
+        }
+        user.prefs.proxy.enabled = input.enabled;
+        user.prefs.proxy.server = server;
+        user.prefs.proxy.username = input.username.trim().to_owned();
+        if let Some(password) = input.password {
+            if password.expose().len() > 512 || password.expose().chars().any(|ch| ch.is_control())
+            {
+                return Err(Problem::new(codes::VALIDATION, "代理密码包含非法字符"));
+            }
+            user.prefs.proxy.password = password.expose().to_owned();
+        }
+        user.prefs.proxy.no_proxy = no_proxy;
+        self.save_prefs(user.uid, &user.prefs)?;
+        Ok(user.prefs.view())
+    }
+
+    pub fn update_service(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+        service_enabled: bool,
+        auto_start: bool,
+    ) -> Result<RuntimePreferences, Problem> {
+        let mut user = self.prepare(identity, user_id)?;
+        user.prefs.service_enabled = service_enabled;
+        user.prefs.auto_start = auto_start;
+        self.save_prefs(user.uid, &user.prefs)?;
+        Ok(user.prefs.view())
+    }
+
+    pub fn current_service_enabled(
+        &self,
+        identity: &IdentityMap,
+        user_id: i64,
+    ) -> Result<bool, Problem> {
+        Ok(self.prepare(identity, user_id)?.prefs.service_enabled)
     }
 }
 
@@ -597,8 +976,8 @@ pub async fn status(executor: &dyn CommandExecutor, user: &PreparedUser) -> Runt
     }
 }
 
-/// 列出当前用户态命名空间的全部容器。
-pub async fn list_containers(
+/// 列出当前用户态命名空间的容器（不带资源统计）。
+pub async fn list_containers_raw(
     executor: &dyn CommandExecutor,
     user: &PreparedUser,
 ) -> Result<ContainerList, Problem> {
@@ -633,6 +1012,16 @@ pub async fn list_containers(
             .with_detail(short_detail(&detail))
     })?;
     Ok(ContainerList { items })
+}
+
+/// 列出当前用户态命名空间的全部容器并合并实时资源统计。
+pub async fn list_containers(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+) -> Result<ContainerList, Problem> {
+    let mut list = list_containers_raw(executor, user).await?;
+    apply_stats(executor, user, &mut list).await;
+    Ok(list)
 }
 
 /// 读取目标容器日志（只读；目标必须存在于当前用户态命名空间）。
@@ -969,13 +1358,6 @@ pub fn check_action_target(
     container: &ContainerInfo,
     action: ContainerAction,
 ) -> Result<(), Problem> {
-    if !container.managed {
-        return Err(Problem::new(
-            codes::RUNTIME_CONTAINER_UNMANAGED,
-            "该容器不是 ovoNAS 管理的容器（缺少 ovonas.managed=true 标签），拒绝变更操作",
-        )
-        .with_detail(format!("container={}", container.name)));
-    }
     let state = container.state.as_str();
     match action {
         ContainerAction::Start if state == "running" => {
@@ -1171,8 +1553,819 @@ fn parse_container(value: &Value) -> Option<ContainerInfo> {
         ports: parse_ports(value.get("Ports")),
         app_id,
         managed,
+        project: labels_get(&labels, "com.docker.compose.project")
+            .or_else(|| labels_get(&labels, "io.podman.compose.project")),
+        service: labels_get(&labels, "com.docker.compose.service")
+            .or_else(|| labels_get(&labels, "io.podman.compose.service")),
+        image_id: text_field(value, "ImageID"),
+        autostart: labels_get(&labels, "ovonas.autostart").as_deref() == Some("true"),
+        stats: None,
         created_at: created_at(value),
     })
+}
+
+fn write_user_file(
+    user: &PreparedUser,
+    path: &Path,
+    content: &str,
+    mode: u32,
+) -> Result<(), Problem> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "目标必须是普通文件（拒绝符号链接/目录）",
+        )
+        .with_detail(path.display().to_string()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "目标路径缺少父目录"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temp = parent.join(format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true).mode(mode);
+        let mut file = options.open(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))?;
+        if user.privileged {
+            std::os::unix::fs::chown(&temp, Some(user.uid), Some(user.gid))?;
+        }
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "写入用户态配置文件失败")
+                .with_detail(format!("{}: {error}", path.display())),
+        );
+    }
+    Ok(())
+}
+
+fn write_registries_conf(user: &PreparedUser, mirrors: &[String]) -> Result<(), Problem> {
+    let dir = user.home.join(".config/ovonas");
+    let path = dir.join("registries.conf");
+    if mirrors.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(
+                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理加速源配置失败")
+                        .with_detail(error.to_string()),
+                );
+            }
+        }
+        return Ok(());
+    }
+    ensure_user_dir(
+        &user.home.join(".config"),
+        user.uid,
+        user.gid,
+        user.privileged,
+    )?;
+    ensure_user_dir(&dir, user.uid, user.gid, user.privileged)?;
+    let mut content = String::from(
+        "# 由 ovoNAS 管理：Docker Hub 镜像加速（按顺序尝试）\nunqualified-search-registries = [\"docker.io\"]\n\n[[registry]]\nlocation = \"docker.io\"\n",
+    );
+    for mirror in mirrors {
+        let location = mirror
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        if location.is_empty() {
+            continue;
+        }
+        content.push_str("[[registry.mirror]]\nlocation = \"");
+        content.push_str(location);
+        content.push_str("\"\n");
+    }
+    write_user_file(user, &path, &content, 0o600)
+}
+
+/// 停止当前用户态命名空间中所有运行中的容器（停用服务前调用）。
+pub async fn stop_all_containers(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+) -> Result<(), Problem> {
+    let context = user.context(None);
+    let Some(output) = run_user(
+        executor,
+        &context,
+        "podman",
+        &["stop", "--all", "--time", "2"],
+        ACTION_TIMEOUT,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    if !output.success {
+        return Err(
+            Problem::new(codes::RUNTIME_COMMAND_FAILED, "停用服务前停止容器失败").with_detail(
+                short_detail(if output.stderr.trim().is_empty() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                }),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// 拉取镜像（同步执行；调用方已校验票据与权限）。
+pub async fn pull_image(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    image: &str,
+) -> Result<ImagePullOutcome, Problem> {
+    crate::commands::validate_image_ref(image).map_err(|problem| {
+        Problem::new(codes::VALIDATION, "镜像引用不合法").with_detail(problem.to_string())
+    })?;
+    user.ensure_service_enabled()?;
+    let context = user.context(Some(128 * 1024));
+    let Some(output) = run_user(
+        executor,
+        &context,
+        "podman",
+        &["pull", image],
+        Duration::from_secs(600),
+    )
+    .await
+    else {
+        return Err(Problem::new(
+            codes::RUNTIME_NOT_INSTALLED,
+            "未检测到 Podman，无法拉取镜像",
+        ));
+    };
+    if !output.success {
+        return Err(Problem::new(
+            codes::RUNTIME_COMMAND_FAILED,
+            "拉取镜像失败（检查网络、加速源或代理设置）",
+        )
+        .with_detail(short_detail(if output.stderr.trim().is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        })));
+    }
+    let message = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_owned);
+    Ok(ImagePullOutcome {
+        image: image.to_owned(),
+        message,
+    })
+}
+
+/// 创建并启动容器（调用方已完成票据校验）。
+pub async fn create_container(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    params: &RuntimeContainerCreateParams,
+) -> Result<RuntimeContainerCreated, Problem> {
+    crate::commands::validate_container_name(&params.name)
+        .map_err(|p| Problem::new(codes::VALIDATION, "容器名不合法").with_detail(p.to_string()))?;
+    crate::commands::validate_image_ref(&params.image).map_err(|p| {
+        Problem::new(codes::VALIDATION, "镜像引用不合法").with_detail(p.to_string())
+    })?;
+    crate::commands::validate_restart_policy(&params.restart).map_err(|p| {
+        Problem::new(codes::VALIDATION, "重启策略不合法").with_detail(p.to_string())
+    })?;
+    if params.ports.len() > 64
+        || params.env.len() > 128
+        || params.volumes.len() > 64
+        || params.command.len() > 64
+    {
+        return Err(Problem::new(codes::VALIDATION, "容器参数数量超过上限"));
+    }
+    for port in &params.ports {
+        crate::commands::validate_port_spec(port).map_err(|p| {
+            Problem::new(codes::VALIDATION, "端口映射不合法").with_detail(p.to_string())
+        })?;
+    }
+    for env in &params.env {
+        crate::commands::validate_env_spec(env).map_err(|p| {
+            Problem::new(codes::VALIDATION, "环境变量不合法").with_detail(p.to_string())
+        })?;
+    }
+    for volume in &params.volumes {
+        crate::commands::validate_volume_spec(volume).map_err(|p| {
+            Problem::new(codes::VALIDATION, "卷挂载不合法").with_detail(p.to_string())
+        })?;
+    }
+    for arg in &params.command {
+        crate::commands::validate_command_arg(arg).map_err(|p| {
+            Problem::new(codes::VALIDATION, "启动命令参数不合法").with_detail(p.to_string())
+        })?;
+    }
+    user.ensure_service_enabled()?;
+    let mut args: Vec<String> = vec![
+        "run".to_owned(),
+        "-d".to_owned(),
+        "--name".to_owned(),
+        params.name.clone(),
+        "--label".to_owned(),
+        "ovonas.managed=true".to_owned(),
+    ];
+    if params.autostart {
+        args.extend(["--label".to_owned(), "ovonas.autostart=true".to_owned()]);
+    }
+    args.extend(["--restart".to_owned(), params.restart.clone()]);
+    for port in &params.ports {
+        args.extend(["-p".to_owned(), port.clone()]);
+    }
+    for env in &params.env {
+        args.extend(["-e".to_owned(), env.clone()]);
+    }
+    for volume in &params.volumes {
+        args.extend(["-v".to_owned(), volume.clone()]);
+    }
+    args.push(params.image.clone());
+    args.extend(params.command.iter().cloned());
+    let context = user.context(Some(64 * 1024));
+    let spec = CommandSpec::new("podman").args(args);
+    let output = executor
+        .run_context(&spec, &context, Duration::from_secs(600))
+        .await;
+    if output.exit_code.is_none() {
+        return Err(Problem::new(
+            codes::RUNTIME_NOT_INSTALLED,
+            "未检测到 Podman，无法创建容器",
+        ));
+    }
+    if !output.success {
+        return Err(Problem::new(
+            codes::RUNTIME_COMMAND_FAILED,
+            "创建/启动容器失败（镜像可能尚未拉取，或端口/名称冲突）",
+        )
+        .with_detail(short_detail(if output.stderr.trim().is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        })));
+    }
+    let id = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    Ok(RuntimeContainerCreated {
+        id,
+        name: params.name.clone(),
+        message: Some("已创建并启动".to_owned()),
+    })
+}
+
+fn parse_size(text: &str) -> u64 {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0;
+    }
+    let boundary = text
+        .char_indices()
+        .find(|(_, ch)| !ch.is_ascii_digit() && *ch != '.')
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let number = text[..boundary].parse::<f64>().unwrap_or(0.0);
+    if !number.is_finite() || number < 0.0 {
+        return 0;
+    }
+    let unit = text[boundary..].trim().to_ascii_lowercase();
+    let multiplier = match unit.as_str() {
+        "" | "b" => 1.0,
+        "kb" | "k" => 1_000.0,
+        "kib" => 1_024.0,
+        "mb" | "m" => 1_000_000.0,
+        "mib" => 1_048_576.0,
+        "gb" | "g" => 1_000_000_000.0,
+        "gib" => 1_073_741_824.0,
+        "tb" => 1_000_000_000_000.0,
+        "tib" => 1_099_511_627_776.0,
+        _ => 1.0,
+    };
+    (number * multiplier) as u64
+}
+
+fn parse_pair(text: &str) -> (u64, u64) {
+    match text.split_once('/') {
+        Some((left, right)) => (parse_size(left), parse_size(right)),
+        None => (parse_size(text), 0),
+    }
+}
+
+fn parse_stats_entry(value: &Value) -> Option<(String, String, ContainerStats)> {
+    let id = value
+        .get("id")
+        .or_else(|| value.get("ID"))
+        .and_then(Value::as_str)?
+        .to_owned();
+    let name = value
+        .get("name")
+        .or_else(|| value.get("Name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let cpu_text = value
+        .get("cpu_percent")
+        .or_else(|| value.get("CPU"))
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.as_f64().map(|_| "0"))
+                .map(|s| s.trim_end_matches('%'))
+        })
+        .unwrap_or("0");
+    let cpu_percent = cpu_text.parse::<f64>().unwrap_or(0.0);
+    let mem_used = value
+        .get("mem_usage")
+        .or_else(|| value.get("MemUsage"))
+        .and_then(Value::as_str);
+    let mem_pair = mem_used.map(parse_pair).unwrap_or((0, 0));
+    if mem_pair.1 != 0 {
+        // Podman stats 的 mem_usage 为 "used / limit" 时分别展示用量与限额。
+    }
+    let (net_rx, net_tx) = value
+        .get("net_io")
+        .or_else(|| value.get("NetIO"))
+        .and_then(Value::as_str)
+        .map(parse_pair)
+        .unwrap_or((0, 0));
+    Some((
+        id,
+        name,
+        ContainerStats {
+            cpu_percent,
+            memory_bytes: mem_pair.0,
+            memory_limit_bytes: mem_pair.1,
+            net_rx_bytes: net_rx,
+            net_tx_bytes: net_tx,
+        },
+    ))
+}
+
+async fn apply_stats(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    list: &mut ContainerList,
+) {
+    if list.items.is_empty() {
+        return;
+    }
+    let context = user.context(Some(MAX_STREAM_OUTPUT_BYTES));
+    let Some(output) = run_user(
+        executor,
+        &context,
+        "podman",
+        &["stats", "--no-stream", "--format", "json"],
+        TIMEOUT,
+    )
+    .await
+    else {
+        return;
+    };
+    if !output.success {
+        return;
+    }
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&output.stdout) else {
+        return;
+    };
+    let stats: Vec<_> = items.iter().filter_map(parse_stats_entry).collect();
+    for container in &mut list.items {
+        let found = stats.iter().find(|(sid, name, _)| {
+            (!name.is_empty() && name == &container.name)
+                || (!sid.is_empty()
+                    && (container.id == *sid || container.id.starts_with(sid.as_str())))
+        });
+        if let Some((_, _, value)) = found {
+            container.stats = Some(value.clone());
+        }
+    }
+}
+
+/// 列出 Podman 网络。
+pub async fn list_networks(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+) -> Result<RuntimeNetworkList, Problem> {
+    let context = user.context(Some(MAX_STREAM_OUTPUT_BYTES));
+    let Some(output) = run_user(
+        executor,
+        &context,
+        "podman",
+        &["network", "ls", "--format", "json"],
+        TIMEOUT,
+    )
+    .await
+    else {
+        return Err(Problem::new(
+            codes::RUNTIME_NOT_INSTALLED,
+            "未检测到 Podman，无法列出网络",
+        ));
+    };
+    if !output.success {
+        return Err(
+            Problem::new(codes::RUNTIME_UNAVAILABLE, "无法读取 Podman 网络列表").with_detail(
+                short_detail(if output.stderr.trim().is_empty() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                }),
+            ),
+        );
+    }
+    let trimmed = output.stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(RuntimeNetworkList::default());
+    }
+    let value: Value = serde_json::from_str(trimmed).map_err(|error| {
+        Problem::new(codes::RUNTIME_UNAVAILABLE, "无法解析 Podman 网络列表")
+            .with_detail(error.to_string())
+    })?;
+    let items = match value {
+        Value::Array(items) => items,
+        _ => {
+            return Err(Problem::new(
+                codes::RUNTIME_UNAVAILABLE,
+                "Podman 网络列表不是数组",
+            ));
+        }
+    };
+    let mut networks = Vec::new();
+    for item in items {
+        let name = text_field(&item, "Name")
+            .or_else(|| text_field(&item, "name"))
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let id = text_field(&item, "ID")
+            .or_else(|| text_field(&item, "id"))
+            .unwrap_or_else(|| name.clone());
+        let driver = text_field(&item, "Driver")
+            .or_else(|| text_field(&item, "driver"))
+            .unwrap_or_else(|| "bridge".to_owned());
+        let mut subnets = Vec::new();
+        for key in ["Subnets", "subnets"] {
+            if let Some(Value::Array(values)) = item.get(key) {
+                for value in values {
+                    if let Some(text) = value.as_str() {
+                        subnets.push(text.to_owned());
+                    } else if let Some(text) =
+                        text_field(value, "Subnet").or_else(|| text_field(value, "subnet"))
+                    {
+                        subnets.push(text);
+                    }
+                }
+            }
+        }
+        networks.push(RuntimeNetwork {
+            id,
+            name,
+            driver,
+            subnets,
+        });
+    }
+    Ok(RuntimeNetworkList { items: networks })
+}
+
+/// 创建/删除 Podman 网络（调用方已校验票据）。
+pub async fn network_action(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    action: NetworkAction,
+    name: &str,
+) -> Result<NetworkOutcome, Problem> {
+    crate::commands::validate_network_name(name)
+        .map_err(|p| Problem::new(codes::VALIDATION, "网络名不合法").with_detail(p.to_string()))?;
+    if action == NetworkAction::Create {
+        user.ensure_service_enabled()?;
+    }
+    let args = match action {
+        NetworkAction::Create => vec!["network", "create", name],
+        NetworkAction::Remove => vec!["network", "rm", name],
+    };
+    let context = user.context(Some(64 * 1024));
+    let Some(output) = run_user(executor, &context, "podman", &args, ACTION_TIMEOUT).await else {
+        return Err(Problem::new(
+            codes::RUNTIME_NOT_INSTALLED,
+            "未检测到 Podman",
+        ));
+    };
+    if !output.success {
+        return Err(Problem::new(
+            codes::RUNTIME_COMMAND_FAILED,
+            format!("Podman 网络 {} 操作失败", action.as_str()),
+        )
+        .with_detail(short_detail(if output.stderr.trim().is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        })));
+    }
+    let message = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned);
+    Ok(NetworkOutcome {
+        name: name.to_owned(),
+        action,
+        message,
+    })
+}
+
+fn compose_root(user: &PreparedUser) -> PathBuf {
+    user.home.join("compose")
+}
+
+fn compose_dir(user: &PreparedUser, project: &str) -> PathBuf {
+    compose_root(user).join(project)
+}
+
+fn ensure_compose_dir(user: &PreparedUser, project: &str) -> Result<PathBuf, Problem> {
+    crate::commands::validate_project_name(project)
+        .map_err(|p| Problem::new(codes::VALIDATION, "项目名不合法").with_detail(p.to_string()))?;
+    ensure_user_dir(&compose_root(user), user.uid, user.gid, user.privileged)?;
+    let dir = compose_dir(user, project);
+    ensure_user_dir(&dir, user.uid, user.gid, user.privileged)?;
+    Ok(dir)
+}
+
+fn save_compose_yaml(user: &PreparedUser, project: &str, yaml: &str) -> Result<(), Problem> {
+    if yaml.trim().is_empty() || yaml.len() > 131_072 || yaml.contains('\0') {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "Compose 内容不能为空、不能含 NUL，且不超过 128 KiB",
+        ));
+    }
+    let dir = ensure_compose_dir(user, project)?;
+    write_user_file(user, &dir.join("compose.yaml"), yaml, 0o600)
+}
+
+fn compose_file_exists(dir: &Path) -> Result<bool, Problem> {
+    let path = dir.join("compose.yaml");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "compose.yaml 必须是普通文件",
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取 compose.yaml 失败")
+                .with_detail(error.to_string()),
+        ),
+    }
+}
+
+/// 列出 Compose 项目（扫描项目目录并按容器标签统计运行状态）。
+pub async fn list_compose_projects(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+) -> Result<ComposeProjectList, Problem> {
+    let containers = match list_containers_raw(executor, user).await {
+        Ok(list) => list.items,
+        Err(problem) if problem.code == codes::RUNTIME_NOT_INSTALLED => Vec::new(),
+        Err(problem) => return Err(problem),
+    };
+    let mut projects: std::collections::BTreeMap<String, ComposeProject> =
+        std::collections::BTreeMap::new();
+    let root = compose_root(user);
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if crate::commands::validate_project_name(&name).is_err() {
+                continue;
+            }
+            if !matches!(compose_file_exists(&entry.path()), Ok(true)) {
+                continue;
+            }
+            let created_at = std::fs::metadata(entry.path().join("compose.yaml"))
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(DateTime::<Utc>::from)
+                .map(|time| time.to_rfc3339());
+            projects.insert(
+                name.clone(),
+                ComposeProject {
+                    name,
+                    status: "stopped".to_owned(),
+                    containers_total: 0,
+                    containers_running: 0,
+                    created_at,
+                },
+            );
+        }
+    }
+    for container in containers {
+        let Some(project) = container.project.clone() else {
+            continue;
+        };
+        if crate::commands::validate_project_name(&project).is_err() {
+            continue;
+        }
+        let entry = projects
+            .entry(project.clone())
+            .or_insert_with(|| ComposeProject {
+                name: project,
+                status: "stopped".to_owned(),
+                containers_total: 0,
+                containers_running: 0,
+                created_at: container.created_at.clone(),
+            });
+        entry.containers_total += 1;
+        if container.state == "running" {
+            entry.containers_running += 1;
+        }
+        if entry.created_at.is_none() {
+            entry.created_at = container.created_at.clone();
+        }
+    }
+    for project in projects.values_mut() {
+        project.status = if project.containers_total == 0 {
+            "stopped".to_owned()
+        } else if project.containers_running == project.containers_total {
+            "running".to_owned()
+        } else if project.containers_running > 0 {
+            "partial".to_owned()
+        } else {
+            "stopped".to_owned()
+        };
+    }
+    Ok(ComposeProjectList {
+        items: projects.into_values().collect(),
+    })
+}
+
+/// 执行 Compose 项目动作（调用方已完成票据校验）。
+pub async fn compose_action(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    project: &str,
+    action: ComposeAction,
+    compose_yaml: Option<&str>,
+) -> Result<ComposeOutcome, Problem> {
+    crate::commands::validate_project_name(project)
+        .map_err(|p| Problem::new(codes::VALIDATION, "项目名不合法").with_detail(p.to_string()))?;
+    if compose_yaml.is_some() && action != ComposeAction::Up {
+        return Err(Problem::new(
+            codes::VALIDATION,
+            "只有 up 动作可以保存 Compose 内容",
+        ));
+    }
+    if let Some(yaml) = compose_yaml {
+        save_compose_yaml(user, project, yaml)?;
+    }
+    let dir = compose_dir(user, project);
+    let exists = compose_file_exists(&dir)?;
+    if !exists && action != ComposeAction::Remove {
+        return Err(Problem::new(
+            codes::RUNTIME_COMPOSE_NOT_FOUND,
+            "Compose 项目不存在或缺少 compose.yaml",
+        )
+        .with_detail(project.to_owned()));
+    }
+    if matches!(
+        action,
+        ComposeAction::Up | ComposeAction::Start | ComposeAction::Restart
+    ) {
+        user.ensure_service_enabled()?;
+    }
+    if action == ComposeAction::Remove {
+        let containers = list_containers_raw(executor, user).await?;
+        let has_containers = containers
+            .items
+            .iter()
+            .any(|item| item.project.as_deref() == Some(project));
+        if !has_containers || !exists {
+            if dir.is_dir() {
+                std::fs::remove_dir_all(&dir).map_err(|error| {
+                    Problem::new(codes::RUNTIME_COMMAND_FAILED, "删除项目目录失败")
+                        .with_detail(error.to_string())
+                })?;
+            }
+            return Ok(ComposeOutcome {
+                project: project.to_owned(),
+                action,
+                message: Some("项目已删除".to_owned()),
+            });
+        }
+    }
+    let tail_args: Vec<&str> = match action {
+        ComposeAction::Up => vec!["up", "-d"],
+        ComposeAction::Start => vec!["start"],
+        ComposeAction::Stop => vec!["stop"],
+        ComposeAction::Restart => vec!["restart"],
+        ComposeAction::Down | ComposeAction::Remove => vec!["down"],
+    };
+    let mut args: Vec<String> = vec![
+        "-p".to_owned(),
+        project.to_owned(),
+        "-f".to_owned(),
+        "compose.yaml".to_owned(),
+    ];
+    args.extend(tail_args.into_iter().map(str::to_owned));
+    let mut context = user.context(Some(256 * 1024));
+    context.cwd = Some(dir.clone());
+    let spec = CommandSpec::new("podman-compose").args(args);
+    let output = executor
+        .run_context(&spec, &context, Duration::from_secs(600))
+        .await;
+    if output.exit_code.is_none() {
+        return Err(Problem::new(
+            codes::RUNTIME_UNAVAILABLE,
+            "无法执行 podman-compose（请确认已安装 podman-compose）",
+        ));
+    }
+    // podman-compose 1.0.x 会在子命令失败时仍以 0 退出，并在 stdout 打印 `exit code: N`。
+    let nested_failure = output.stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("exit code:")?.trim();
+        (!value.is_empty() && value != "0").then(|| value.to_owned())
+    });
+    if !output.success || nested_failure.is_some() {
+        let detail = if !output.stderr.trim().is_empty() {
+            output.stderr.clone()
+        } else {
+            output.stdout.clone()
+        };
+        let prefix = nested_failure
+            .map(|code| format!("podman-compose 子命令退出码 {code}："))
+            .unwrap_or_default();
+        return Err(Problem::new(
+            codes::RUNTIME_COMMAND_FAILED,
+            format!("Compose 项目 {} 操作失败", action.as_str()),
+        )
+        .with_detail(format!("{prefix}{}", short_detail(&detail))));
+    }
+    if action == ComposeAction::Remove {
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            return Err(Problem::new(
+                codes::RUNTIME_COMMAND_FAILED,
+                "项目容器已停止，但删除项目目录失败",
+            )
+            .with_detail(error.to_string()));
+        }
+    }
+    Ok(ComposeOutcome {
+        project: project.to_owned(),
+        action,
+        message: Some(format!("项目 {} 已 {}", project, action.as_str())),
+    })
+}
+
+/// 开机自动启动带 `ovonas.autostart=true` 标签的容器。
+pub async fn autostart_containers(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+) -> Result<AutostartOutcome, Problem> {
+    if !user.prefs.auto_start || !user.prefs.service_enabled {
+        return Ok(AutostartOutcome { started: 0 });
+    }
+    let list = list_containers_raw(executor, user).await?;
+    let context = user.context(None);
+    let mut started = 0u32;
+    for container in list.items {
+        if !container.autostart || container.state == "running" {
+            continue;
+        }
+        let output = run_user(
+            executor,
+            &context,
+            "podman",
+            &["start", &container.id],
+            ACTION_TIMEOUT,
+        )
+        .await;
+        if output.is_some_and(|value| value.success) {
+            started += 1;
+        }
+    }
+    Ok(AutostartOutcome { started })
 }
 
 /// 解析 `podman ps -a --format json`（数组或逐行 JSON 均可）。
@@ -1207,6 +2400,19 @@ pub fn parse_ps(output: &str) -> Result<Vec<ContainerInfo>, String> {
 mod tests {
     use super::*;
     use crate::commands::{CommandOutput, RecordingExecutor};
+
+    fn test_user(home: &str, runtime_dir: &str) -> PreparedUser {
+        PreparedUser {
+            user_id: 1,
+            host_username: "tc191".to_owned(),
+            uid: 10000,
+            gid: 10000,
+            home: PathBuf::from(home),
+            runtime_dir: PathBuf::from(runtime_dir),
+            prefs: StoredPrefs::default(),
+            privileged: false,
+        }
+    }
 
     fn podman_version() -> CommandOutput {
         CommandOutput::with_stdout("4.3.1")
@@ -1296,14 +2502,7 @@ mod tests {
             podman_info(),
             CommandOutput::failure(1, "podman-compose missing"),
         ]);
-        let user = PreparedUser {
-            user_id: 1,
-            host_username: "tc191".to_owned(),
-            uid: 10000,
-            gid: 10000,
-            home: PathBuf::from("/var/lib/ovonas-runtime/10000"),
-            runtime_dir: PathBuf::from("/run/ovonas-runtime/10000"),
-        };
+        let user = test_user("/var/lib/ovonas-runtime/10000", "/run/ovonas-runtime/10000");
         let status = status(&executor, &user).await;
         assert_eq!(status.runtime.as_deref(), Some("podman"));
         assert!(status.installed);
@@ -1330,14 +2529,7 @@ mod tests {
             duration: Duration::ZERO,
             timed_out: false,
         }]);
-        let user = PreparedUser {
-            user_id: 1,
-            host_username: "tc191".to_owned(),
-            uid: 10000,
-            gid: 10000,
-            home: PathBuf::from("/tmp/home"),
-            runtime_dir: PathBuf::from("/tmp/run"),
-        };
+        let user = test_user("/tmp/home", "/tmp/run");
         let status = status(&executor, &user).await;
         assert!(!status.installed);
         assert!(!status.running);
@@ -1351,14 +2543,7 @@ mod tests {
             CommandOutput::with_stdout("false"),
             CommandOutput::failure(1, ""),
         ]);
-        let user = PreparedUser {
-            user_id: 1,
-            host_username: "tc191".to_owned(),
-            uid: 10000,
-            gid: 10000,
-            home: PathBuf::from("/tmp/home"),
-            runtime_dir: PathBuf::from("/tmp/run"),
-        };
+        let user = test_user("/tmp/home", "/tmp/run");
         let status = status(&executor, &user).await;
         assert!(status.installed);
         assert!(!status.running);
@@ -1368,14 +2553,7 @@ mod tests {
     #[tokio::test]
     async fn list_parses_ps_output_and_maps_errors() {
         let executor = RecordingExecutor::with_outputs([CommandOutput::with_stdout(sample_ps())]);
-        let user = PreparedUser {
-            user_id: 1,
-            host_username: "tc191".to_owned(),
-            uid: 10000,
-            gid: 10000,
-            home: PathBuf::from("/tmp/home"),
-            runtime_dir: PathBuf::from("/tmp/run"),
-        };
+        let user = test_user("/tmp/home", "/tmp/run");
         let list = list_containers(&executor, &user).await.expect("列表");
         assert_eq!(list.items.len(), 2);
         assert!(list.items[0].managed);
@@ -1392,6 +2570,11 @@ mod tests {
             ports: vec![],
             app_id: None,
             managed: true,
+            project: None,
+            service: None,
+            image_id: None,
+            autostart: false,
+            stats: None,
             created_at: None,
         };
         assert!(check_action_target(&container, ContainerAction::Start).is_err());
@@ -1400,8 +2583,9 @@ mod tests {
         container.state = "exited".to_owned();
         assert!(check_action_target(&container, ContainerAction::Start).is_ok());
         assert!(check_action_target(&container, ContainerAction::Remove).is_ok());
+        // 用户态命名空间内所有容器都归当前用户管理，外部容器也可启停。
         container.managed = false;
-        assert!(check_action_target(&container, ContainerAction::Start).is_err());
+        assert!(check_action_target(&container, ContainerAction::Start).is_ok());
     }
 
     #[test]

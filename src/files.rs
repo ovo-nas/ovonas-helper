@@ -21,21 +21,20 @@ use std::time::{Duration, Instant};
 use chrono::{TimeZone, Utc};
 use nix::dir::Dir;
 use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
-use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
+use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat};
 use nix::unistd::{
     Gid, Uid, User, fchown, getegid, geteuid, getgrouplist, getgroups, setfsgid, setfsuid,
 };
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
-    FileListResult, FileMkdirParams, FileMoveCleanupParams, FileOperationResult,
-    FilePurgeBatchParams, FilePurgeParams, FileReadChunkParams, FileReadChunkResult,
-    FileReadCloseParams, FileReadOpenParams, FileReadOpenResult, FileRenameParams,
-    FileRenameResult, FileStatParams, FileTrashEmptyParams, FileTrashListParams,
-    FileTrashListResult, FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams,
-    FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult, FileWriteCloseParams,
-    FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk, encode_file_chunk,
-    file_delete_digest, file_target,
+    FileListResult, FileMkdirParams, FileOperationResult, FilePurgeBatchParams, FilePurgeParams,
+    FileReadChunkParams, FileReadChunkResult, FileReadCloseParams, FileReadOpenParams,
+    FileReadOpenResult, FileRenameParams, FileRenameResult, FileStatParams, FileTrashEmptyParams,
+    FileTrashListParams, FileTrashListResult, FileTrashParams, FileTrashPurgeParams,
+    FileTrashRestoreParams, FileWriteAbortParams, FileWriteChunkParams, FileWriteChunkResult,
+    FileWriteCloseParams, FileWriteOpenParams, FileWriteOpenResult, TrashItem, decode_file_chunk,
+    encode_file_chunk, file_delete_digest, file_target,
 };
 use ovonas_storage::host::RealHost;
 use ovonas_storage::mount::{find_by_mount_point, read_mountinfo};
@@ -1345,12 +1344,6 @@ pub fn purge_path(params: FilePurgeParams) -> Result<FileOperationResult, Proble
     Ok(FileOperationResult::Purged)
 }
 
-/// 后台移动任务成功复制后的源清理：直接移除，不进入回收站。
-pub fn move_cleanup(params: FileMoveCleanupParams) -> Result<FileOperationResult, Problem> {
-    remove_live_path(&params.mount_path, &params.identity, &params.path)?;
-    Ok(FileOperationResult::Purged)
-}
-
 /// 批量永久删除前的只读预检：校验路径、是否存在、租约与父子重叠。
 /// 该步骤在 Helper 消费一次性票据之前执行，避免非法请求白耗票据。
 pub fn validate_purge_batch(params: &FilePurgeBatchParams) -> Result<(), Problem> {
@@ -1723,17 +1716,28 @@ pub fn read_open(
     let components = relative_components(&params.path)?;
     let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
+    // 先以不跟随符号链接的方式确认类型，避免对 FIFO 等特殊文件执行阻塞式 open。
+    let before = stat_at(&parent, &name)?;
+    if SFlag::from_bits_truncate(before.st_mode) != SFlag::S_IFREG {
+        return Err(Problem::new(codes::FILE_PATH_INVALID, "只允许下载普通文件"));
+    }
     let fd = openat(
         parent.as_fd(),
         name.as_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::empty(),
     )
     .map_err(|error| map_nix(error, "打开文件"))?;
     let file = File::from(fd);
-    let stat = stat_at(&parent, &name)?;
-    if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG {
-        return Err(Problem::new(codes::FILE_PATH_INVALID, "只允许下载普通文件"));
+    let stat = fstat(file.as_fd()).map_err(|error| map_nix(error, "检查文件"))?;
+    if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG
+        || stat.st_dev != before.st_dev
+        || stat.st_ino != before.st_ino
+    {
+        return Err(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "只允许下载普通文件，且文件在打开过程中发生了变化",
+        ));
     }
     let size = u64::try_from(stat.st_size.max(0)).unwrap_or(0);
     let etag = format!("{:x}-{:x}-{:x}", stat.st_ino, size, mtime_ns(&stat));
@@ -1855,6 +1859,30 @@ mod tests {
         assert!(relative_components(".ovonas-upload-abc").is_err());
         assert!(relative_components("media/.ovonas-purge-abc").is_err());
         assert!(relative_components(".ovonas/runtime/1000").is_err());
+    }
+
+    #[test]
+    fn read_open_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let sessions = FileSessions::default();
+        let error = read_open(
+            FileReadOpenParams {
+                pool_id: "pool-1".to_owned(),
+                mount_path,
+                path: "pipe".to_owned(),
+                identity: identity(),
+            },
+            &sessions,
+        )
+        .expect_err("FIFO 应被拒绝");
+        assert_eq!(error.code, codes::FILE_PATH_INVALID);
     }
 
     #[test]

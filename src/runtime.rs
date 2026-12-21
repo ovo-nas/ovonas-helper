@@ -9,13 +9,18 @@
 //!   托管容器，并在执行前校验一次性票据（绑定容器 ID 与动作）；列表/日志只读；
 //! * 所有输出解析都在本模块完成，不把 podman JSON 直接透传给 Web。
 
+use std::fs::File;
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use nix::dir::Dir;
+use nix::fcntl::{AtFlags, OFlag, open, openat};
+use nix::sys::stat::{Mode, SFlag, fstatat};
 use nix::unistd::{Uid, User, getegid, geteuid};
 use ovonas_common::config::RuntimeConfig;
 use ovonas_common::error::{Problem, codes};
@@ -701,6 +706,17 @@ impl RuntimeSettings {
             .map(Path::to_path_buf)
             .ok_or_else(|| Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "目标存储路径缺少父目录"))?;
         let old_storage = user.storage_path();
+        let target_cleanup_root = match new_root.as_deref() {
+            Some(root) => PathBuf::from(root),
+            None => user.home.clone(),
+        };
+        let target_cleanup_components = storage_cleanup_components(user.uid, new_root.is_some());
+        let old_cleanup_root = match user.prefs.storage_pool_root.as_deref() {
+            Some(root) => PathBuf::from(root),
+            None => user.home.clone(),
+        };
+        let old_cleanup_components =
+            storage_cleanup_components(user.uid, user.prefs.storage_pool_root.as_deref().is_some());
         let unchanged = user.prefs.storage_pool_id == new_pool_id
             && user.prefs.storage_pool_root == new_root
             && target_storage == old_storage;
@@ -729,10 +745,11 @@ impl RuntimeSettings {
             if !target_storage.exists() {
                 // 目标尚未创建，由 cp 创建。
             } else if target_storage.is_dir() && dir_is_empty(&target_storage)? {
-                std::fs::remove_dir(&target_storage).map_err(|error| {
-                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理空目标目录失败")
-                        .with_detail(format!("{}: {error}", target_storage.display()))
-                })?;
+                remove_storage_path_no_follow(&target_cleanup_root, &target_cleanup_components)
+                    .map_err(|problem| {
+                        Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理空目标目录失败")
+                            .with_detail(problem_text(&problem))
+                    })?;
             } else {
                 return Err(
                     Problem::new(codes::CONFLICT, "目标存储位置已有容器数据，无法覆盖")
@@ -777,7 +794,8 @@ impl RuntimeSettings {
                 ));
             };
             if !output.success {
-                let _ = std::fs::remove_dir_all(&target_storage);
+                let _ =
+                    remove_storage_path_no_follow(&target_cleanup_root, &target_cleanup_components);
                 return Err(
                     Problem::new(codes::RUNTIME_COMMAND_FAILED, "迁移容器存储数据失败")
                         .with_detail(short_detail(if output.stderr.trim().is_empty() {
@@ -806,8 +824,13 @@ impl RuntimeSettings {
         user.prefs.storage_pool_root = new_root;
         self.save_prefs(user.uid, &user.prefs)?;
         // 迁移成功后清理旧位置副本，避免磁盘重复占用；失败不影响已切换的新位置。
-        if old_exists && old_storage != target_storage && old_storage != target_data_home {
-            let _ = std::fs::remove_dir_all(&old_storage);
+        if old_exists
+            && old_storage != target_storage
+            && old_storage != target_data_home
+            && let Err(error) =
+                remove_storage_path_no_follow(&old_cleanup_root, &old_cleanup_components)
+        {
+            tracing::warn!(%error, "清理旧容器存储目录失败（已切换新位置）");
         }
         Ok(user.preferences_view())
     }
@@ -884,6 +907,162 @@ fn is_real_dir(path: &Path) -> Result<bool, Problem> {
                 .with_detail(format!("{}: {error}", path.display())),
         ),
     }
+}
+
+fn runtime_cleanup_error(message: &str, error: impl std::fmt::Display) -> Problem {
+    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, message).with_detail(error.to_string())
+}
+
+/// 基于受信目录 fd 递归删除，不跟随任何符号链接。
+fn remove_runtime_tree_at(parent: &File, name: &str, depth: u32) -> Result<bool, Problem> {
+    if depth > 64 {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "运行时待清理目录嵌套过深",
+        ));
+    }
+    let stat = match fstatat(parent.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(nix::Error::ENOENT) => return Ok(false),
+        Err(error) => return Err(runtime_cleanup_error("检查待清理路径失败", error)),
+    };
+    if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFDIR {
+        let fd = match openat(
+            parent.as_fd(),
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::Error::ENOENT) => return Ok(false),
+            Err(error) => return Err(runtime_cleanup_error("打开待清理目录失败", error)),
+        };
+        let dir = File::from(fd);
+        let mut children = Vec::new();
+        {
+            let cloned: std::os::fd::OwnedFd = dir
+                .try_clone()
+                .map_err(|error| runtime_cleanup_error("复制待清理目录 fd 失败", error))?
+                .into();
+            let mut iter = Dir::from_fd(cloned)
+                .map_err(|error| runtime_cleanup_error("读取待清理目录失败", error))?;
+            for item in iter.iter() {
+                let item =
+                    item.map_err(|error| runtime_cleanup_error("读取待清理目录项失败", error))?;
+                let child = item.file_name().to_string_lossy().into_owned();
+                if child != "." && child != ".." {
+                    children.push(child);
+                }
+            }
+        }
+        for child in children {
+            remove_runtime_tree_at(&dir, &child, depth + 1)?;
+        }
+        drop(dir);
+        match nix::unistd::unlinkat(parent.as_fd(), name, nix::unistd::UnlinkatFlags::RemoveDir) {
+            Ok(()) => Ok(true),
+            Err(nix::Error::ENOENT) => Ok(false),
+            Err(error) => Err(runtime_cleanup_error("删除运行时目录失败", error)),
+        }
+    } else {
+        match nix::unistd::unlinkat(
+            parent.as_fd(),
+            name,
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        ) {
+            Ok(()) => Ok(true),
+            Err(nix::Error::ENOENT) => Ok(false),
+            Err(error) => Err(runtime_cleanup_error("删除运行时文件失败", error)),
+        }
+    }
+}
+
+/// 从受信根目录逐级 `openat(O_NOFOLLOW)` 后删除指定路径；拒绝任何中间/末级符号链接。
+fn remove_runtime_relative(base: &Path, components: &[&str]) -> Result<bool, Problem> {
+    let Some((last, parents)) = components.split_last() else {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "待清理路径不能为空",
+        ));
+    };
+    for component in components {
+        if component.is_empty()
+            || *component == "."
+            || *component == ".."
+            || component.contains('/')
+        {
+            return Err(Problem::new(
+                codes::RUNTIME_ROOTLESS_SETUP,
+                "待清理路径包含非法组件",
+            ));
+        }
+    }
+    let base_fd = match open(
+        base,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(nix::Error::ENOENT) => return Ok(false),
+        Err(error) => return Err(runtime_cleanup_error("打开受信根目录失败", error)),
+    };
+    let mut dir = base_fd;
+    for component in parents {
+        let fd = match openat(
+            dir.as_fd(),
+            *component,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::Error::ENOENT) => return Ok(false),
+            Err(error) => {
+                return Err(runtime_cleanup_error(
+                    "打开中间目录失败（拒绝符号链接）",
+                    error,
+                ));
+            }
+        };
+        dir = File::from(fd);
+    }
+    match fstatat(dir.as_fd(), *last, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFLNK {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "待清理路径是符号链接，拒绝删除",
+                )
+                .with_detail(components.join("/")));
+            }
+        }
+        Err(nix::Error::ENOENT) => return Ok(false),
+        Err(error) => return Err(runtime_cleanup_error("检查待清理路径失败", error)),
+    }
+    remove_runtime_tree_at(&dir, last, 0)
+}
+
+fn storage_cleanup_components(uid: u32, pool: bool) -> Vec<String> {
+    if pool {
+        vec![
+            ".ovonas".to_owned(),
+            "runtime".to_owned(),
+            uid.to_string(),
+            "containers".to_owned(),
+            "storage".to_owned(),
+        ]
+    } else {
+        vec![
+            ".local".to_owned(),
+            "share".to_owned(),
+            "containers".to_owned(),
+            "storage".to_owned(),
+        ]
+    }
+}
+
+fn remove_storage_path_no_follow(base: &Path, components: &[String]) -> Result<bool, Problem> {
+    let refs: Vec<&str> = components.iter().map(String::as_str).collect();
+    remove_runtime_relative(base, &refs)
 }
 
 fn dir_is_empty(path: &Path) -> Result<bool, Problem> {
@@ -1818,44 +1997,24 @@ pub fn remove_user_state(settings: &RuntimeSettings, uid: u32) -> Result<(), Pro
     // 清理偏好与所选存储空间下的用户数据（仅在确认仍挂载且路径安全时删除）。
     let prefs_path = settings.state_dir.join("prefs").join(format!("{uid}.json"));
     let prefs = read_stored_prefs_file(&prefs_path)?;
+    let uid_text = uid.to_string();
     if let Some(root) = prefs.as_ref().and_then(|p| p.storage_pool_root.as_deref())
         && is_mount_point(root)
     {
-        let root_path = Path::new(root);
-        let ovonas = root_path.join(".ovonas");
-        let runtime = ovonas.join("runtime");
-        let user_dir = runtime.join(uid.to_string());
-        if is_real_dir(&ovonas)? && is_real_dir(&runtime)? && is_real_dir(&user_dir)? {
-            let _ = std::fs::remove_dir_all(&user_dir);
+        if let Err(error) =
+            remove_runtime_relative(Path::new(root), &[".ovonas", "runtime", &uid_text])
+        {
+            tracing::warn!(%error, "清理存储池内用户运行时目录失败");
         }
     }
     if prefs.is_some() {
         let _ = std::fs::remove_file(&prefs_path);
     }
     for base in [&settings.state_dir, &settings.run_dir] {
-        let path = base.join(uid.to_string());
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(Problem::new(
-                        codes::RUNTIME_ROOTLESS_SETUP,
-                        "用户态状态路径不是普通目录，拒绝清理",
-                    )
-                    .with_detail(path.display().to_string()));
-                }
-                std::fs::remove_dir_all(&path).map_err(|error| {
-                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理用户态状态目录失败")
-                        .with_detail(format!("{}: {error}", path.display()))
-                })?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(
-                    Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取用户态状态目录失败")
-                        .with_detail(format!("{}: {error}", path.display())),
-                );
-            }
-        }
+        remove_runtime_relative(base, &[&uid_text]).map_err(|error| {
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "清理用户态状态目录失败")
+                .with_detail(problem_text(&error))
+        })?;
     }
     Ok(())
 }
@@ -2823,12 +2982,10 @@ pub async fn compose_action(
             .iter()
             .any(|item| item.project.as_deref() == Some(project));
         if !has_containers || !exists {
-            if dir.is_dir() {
-                std::fs::remove_dir_all(&dir).map_err(|error| {
-                    Problem::new(codes::RUNTIME_COMMAND_FAILED, "删除项目目录失败")
-                        .with_detail(error.to_string())
-                })?;
-            }
+            remove_runtime_relative(&user.home, &["compose", project]).map_err(|error| {
+                Problem::new(codes::RUNTIME_COMMAND_FAILED, "删除项目目录失败")
+                    .with_detail(problem_text(&error))
+            })?;
             return Ok(ComposeOutcome {
                 project: project.to_owned(),
                 action,
@@ -2882,14 +3039,14 @@ pub async fn compose_action(
         )
         .with_detail(format!("{prefix}{}", short_detail(&detail))));
     }
-    if action == ComposeAction::Remove {
-        if let Err(error) = std::fs::remove_dir_all(&dir) {
-            return Err(Problem::new(
-                codes::RUNTIME_COMMAND_FAILED,
-                "项目容器已停止，但删除项目目录失败",
-            )
-            .with_detail(error.to_string()));
-        }
+    if action == ComposeAction::Remove
+        && let Err(error) = remove_runtime_relative(&user.home, &["compose", project])
+    {
+        return Err(Problem::new(
+            codes::RUNTIME_COMMAND_FAILED,
+            "项目容器已停止，但删除项目目录失败",
+        )
+        .with_detail(problem_text(&error)));
     }
     Ok(ComposeOutcome {
         project: project.to_owned(),
@@ -3183,6 +3340,64 @@ mod tests {
         let link = dir.path().join("subuid");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(ensure_subid_file(&link, "alice").is_err());
+    }
+
+    #[test]
+    fn runtime_cleanup_rejects_symlink_chain_and_preserves_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).expect("home");
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(victim.join("etc")).expect("victim");
+        std::fs::write(victim.join("etc/keep"), "keep").expect("keep");
+        std::os::unix::fs::symlink(&victim, home.join("compose")).expect("symlink");
+        let error =
+            remove_runtime_relative(&home, &["compose", "etc"]).expect_err("中间符号链接必须拒绝");
+        assert_eq!(error.code, codes::RUNTIME_ROOTLESS_SETUP);
+        assert!(victim.join("etc/keep").exists());
+
+        // 末级路径本身是符号链接也不能删除目标目录。
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(target.join("inner")).expect("target");
+        std::fs::write(target.join("inner/keep"), "keep").expect("keep");
+        std::os::unix::fs::symlink(&target, home.join("link")).expect("symlink");
+        let error = remove_runtime_relative(&home, &["link"]).expect_err("末级符号链接必须拒绝");
+        assert_eq!(error.code, codes::RUNTIME_ROOTLESS_SETUP);
+        assert!(target.join("inner/keep").exists());
+    }
+
+    #[test]
+    fn runtime_cleanup_removes_real_tree_without_following_children() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(base.join("tree/sub")).expect("tree");
+        std::fs::create_dir_all(&victim).expect("victim");
+        std::fs::write(base.join("tree/sub/data"), "data").expect("data");
+        std::fs::write(victim.join("keep"), "keep").expect("keep");
+        std::os::unix::fs::symlink(&victim, base.join("tree/evil")).expect("symlink");
+        assert!(remove_runtime_relative(&base, &["tree"]).expect("删除"));
+        assert!(!base.join("tree").exists());
+        assert!(victim.join("keep").exists());
+    }
+
+    #[tokio::test]
+    async fn compose_remove_rejects_compose_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).expect("home");
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(victim.join("victim")).expect("victim");
+        std::fs::write(victim.join("victim/keep"), "keep").expect("keep");
+        std::os::unix::fs::symlink(&victim, home.join("compose")).expect("symlink");
+        let home_text = home.to_string_lossy().into_owned();
+        let user = test_user(&home_text, &home_text);
+        let executor = RecordingExecutor::new();
+        let error = compose_action(&executor, &user, "victim", ComposeAction::Remove, None)
+            .await
+            .expect_err("不能跟随 compose 符号链接删除");
+        assert_eq!(error.code, codes::RUNTIME_COMMAND_FAILED);
+        assert!(victim.join("victim/keep").exists());
     }
 
     #[test]

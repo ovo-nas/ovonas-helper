@@ -3923,7 +3923,11 @@ async fn import_pool(
     let mount_path = params.mount_path.clone();
     let members = plan.devices.clone();
     let fs_uuid = plan.fs_uuid.clone();
-    let probed = probe_device_uuids(state, &params.devices).await;
+    let probed = if filesystem == ovonas_storage::filesystem::FilesystemKind::Btrfs {
+        probe_device_uuids(state, &params.devices).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
         prepare_mount_point(&verify_mount, scan, host)?;
@@ -3985,7 +3989,11 @@ async fn mount_pool(
 
     let mount_path = params.mount_path.clone();
     let fs_uuid = plan.fs_uuid.clone();
-    let probed = probe_device_uuids(state, &params.devices).await;
+    let probed = if filesystem == ovonas_storage::filesystem::FilesystemKind::Btrfs {
+        probe_device_uuids(state, &params.devices).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
         prepare_mount_point(&verify_mount, scan, host)?;
@@ -4079,7 +4087,11 @@ async fn auto_mount_pool(
         }
     } else {
         prepare_mount_point(&mount_path, &scan, state.host.as_ref())?;
-        let probed = probe_device_uuids(state, &params.devices).await;
+        let probed = if filesystem == ovonas_storage::filesystem::FilesystemKind::Btrfs {
+            probe_device_uuids(state, &params.devices).await
+        } else {
+            std::collections::BTreeMap::new()
+        };
         ensure_fs_uuid_present(&scan, state.host.as_ref(), &devices, &fs_uuid, &probed)?;
         for device in &devices {
             ensure_device_unlocked(&scan, state.host.as_ref(), device)?;

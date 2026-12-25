@@ -19,7 +19,7 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 
 ## RPC 与安全
 
-- 71 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
+- 74 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
 - `SO_PEERCRED` 对端校验，`core_uid=0` fail-closed。
 - 危险存储操作必须携带一次性 HMAC 票据；Helper 独立重建计划并重算摘要后校验消费。
 - 文件 RPC 独立校验 identity 与路径；所有文件操作经 `CredentialGuard` 切换目标 UID/GID，不跟随符号链接。

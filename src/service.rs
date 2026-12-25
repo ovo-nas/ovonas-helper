@@ -187,6 +187,13 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
         RpcRequest::RuntimeComposeAction(params) => {
             runtime_compose_action(&state, params, request_id).await
         }
+        RpcRequest::AppInstall(params) => {
+            app_deploy(&state, params, request_id, AppDispatchAction::Install).await
+        }
+        RpcRequest::AppUpdate(params) => {
+            app_deploy(&state, params, request_id, AppDispatchAction::Update).await
+        }
+        RpcRequest::AppUninstall(params) => app_uninstall(&state, params, request_id).await,
         RpcRequest::RuntimeNetworkList(params) => {
             runtime_network_list(&state, params, request_id).await
         }
@@ -1475,6 +1482,247 @@ async fn runtime_compose_action(
                     "user_id": params.user_id,
                     "project": params.project,
                     "action": params.action.as_str(),
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppDispatchAction {
+    Install,
+    Update,
+}
+
+async fn app_deploy(
+    state: &HelperState,
+    params: ovonas_common::rpc::AppDeployParams,
+    request_id: RequestId,
+    action: AppDispatchAction,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::app::{
+        app_action_target, app_install_digest, app_project_name, app_update_digest, sha256_hex,
+        validate_compose_subset,
+    };
+    use ovonas_common::rpc::{AppAction, AppLifecycleOutcome, ComposeAction, OperationKind};
+    let (method, operation, report_action) = match action {
+        AppDispatchAction::Install => {
+            ("app_install", OperationKind::AppInstall, AppAction::Install)
+        }
+        AppDispatchAction::Update => ("app_update", OperationKind::AppUpdate, AppAction::Update),
+    };
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let expected_project = app_project_name(&params.app_id)
+        .ok_or_else(|| Problem::new(codes::VALIDATION, "应用 ID 不合法"))?;
+    if params.project != expected_project {
+        return Err(
+            Problem::new(codes::VALIDATION, "Compose 项目名与应用 ID 不匹配")
+                .with_detail(params.project),
+        );
+    }
+    validate_compose_subset(&params.compose)?;
+    let computed = sha256_hex(&params.compose);
+    if computed != params.compose_sha256 {
+        return Err(Problem::new(
+            codes::RPC_TARGET_MISMATCH,
+            "Compose 内容与摘要不一致",
+        ));
+    }
+    let digest = match action {
+        AppDispatchAction::Install => app_install_digest(
+            &params.app_id,
+            params.version.as_deref(),
+            params.repository.as_deref(),
+            params.commit.as_deref(),
+            &computed,
+        ),
+        AppDispatchAction::Update => app_update_digest(
+            &params.app_id,
+            params.version.as_deref(),
+            params.repository.as_deref(),
+            params.commit.as_deref(),
+            &computed,
+        ),
+    };
+    let target = app_action_target(&params.app_id);
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        operation,
+        &target,
+        &digest,
+        serde_json::json!({
+            "user_id": params.user_id,
+            "app_id": params.app_id,
+            "project": params.project,
+            "compose_sha256": computed,
+        }),
+    )?;
+    match action {
+        AppDispatchAction::Install => {
+            if crate::runtime::compose_project_dir_exists(&user, &params.project)? {
+                // 仅允许重试上次失败的同一应用安装（compose 内容完全一致）。
+                let same = crate::runtime::compose_project_file_exists(&user, &params.project)?
+                    && crate::runtime::read_compose_yaml(&user, &params.project)? == params.compose;
+                if !same {
+                    return Err(Problem::new(
+                        codes::CONFLICT,
+                        "目标 Compose 项目目录已存在，拒绝覆盖",
+                    )
+                    .with_detail(params.project));
+                }
+            }
+        }
+        AppDispatchAction::Update => {
+            if !crate::runtime::compose_project_file_exists(&user, &params.project)? {
+                return Err(Problem::new(
+                    codes::RUNTIME_COMPOSE_NOT_FOUND,
+                    "待更新的 Compose 项目不存在",
+                )
+                .with_detail(params.project));
+            }
+            // 先按旧 Compose 停止并移除容器/网络（命名卷保留），避免
+            // podman-compose 1.0.x 对已存在同名容器直接 up 失败。
+            crate::runtime::compose_action(
+                state.executor.as_ref(),
+                &user,
+                &params.project,
+                ComposeAction::Down,
+                None,
+            )
+            .await
+            .map_err(|problem| {
+                Problem::new(codes::RUNTIME_COMMAND_FAILED, "更新前停止旧应用失败")
+                    .with_detail(problem.to_string())
+            })?;
+        }
+    }
+    match crate::runtime::compose_action(
+        state.executor.as_ref(),
+        &user,
+        &params.project,
+        ComposeAction::Up,
+        Some(&params.compose),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "app_id": params.app_id,
+                    "project": params.project,
+                    "compose_sha256": computed,
+                    "action": report_action.as_str(),
+                })),
+            );
+            Ok(RpcResult::AppLifecycle(AppLifecycleOutcome {
+                app_id: params.app_id,
+                project: params.project,
+                action: report_action,
+                compose_sha256: Some(computed),
+                message: outcome.message,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "app_id": params.app_id,
+                    "project": params.project,
+                    "code": problem.code,
+                })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn app_uninstall(
+    state: &HelperState,
+    params: ovonas_common::rpc::AppUninstallParams,
+    request_id: RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::app::{app_action_target, app_project_name, app_uninstall_digest};
+    use ovonas_common::rpc::{AppAction, AppLifecycleOutcome, ComposeAction, OperationKind};
+    let method = "app_uninstall";
+    let user = prepare_runtime_user(state, params.user_id, request_id, method)?;
+    let expected_project = app_project_name(&params.app_id)
+        .ok_or_else(|| Problem::new(codes::VALIDATION, "应用 ID 不合法"))?;
+    if params.project != expected_project {
+        return Err(
+            Problem::new(codes::VALIDATION, "Compose 项目名与应用 ID 不匹配")
+                .with_detail(params.project),
+        );
+    }
+    let target = app_action_target(&params.app_id);
+    let digest = app_uninstall_digest(&params.app_id, &params.project);
+    verify_runtime_ticket(
+        state,
+        request_id,
+        method,
+        &params.ticket,
+        OperationKind::AppUninstall,
+        &target,
+        &digest,
+        serde_json::json!({
+            "user_id": params.user_id,
+            "app_id": params.app_id,
+            "project": params.project,
+        }),
+    )?;
+    match crate::runtime::compose_action(
+        state.executor.as_ref(),
+        &user,
+        &params.project,
+        ComposeAction::Remove,
+        None,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "app_id": params.app_id,
+                    "project": params.project,
+                    "action": "uninstall",
+                })),
+            );
+            Ok(RpcResult::AppLifecycle(AppLifecycleOutcome {
+                app_id: params.app_id,
+                project: params.project,
+                action: AppAction::Uninstall,
+                compose_sha256: None,
+                message: outcome.message,
+            }))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                method,
+                AuditOutcome::Failure,
+                Some(serde_json::json!({
+                    "user_id": params.user_id,
+                    "app_id": params.app_id,
+                    "project": params.project,
                     "code": problem.code,
                 })),
             );

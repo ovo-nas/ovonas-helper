@@ -2909,6 +2909,69 @@ fn save_compose_yaml(user: &PreparedUser, project: &str, yaml: &str) -> Result<(
     write_user_file(user, &dir.join("compose.yaml"), yaml, 0o600)
 }
 
+/// 目标 Compose 项目目录是否存在（拒绝符号链接/非目录）。
+pub fn compose_project_dir_exists(user: &PreparedUser, project: &str) -> Result<bool, Problem> {
+    crate::commands::validate_project_name(project)
+        .map_err(|p| Problem::new(codes::VALIDATION, "项目名不合法").with_detail(p.to_string()))?;
+    let dir = compose_dir(user, project);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "Compose 项目路径必须是普通目录",
+                )
+                .with_detail(dir.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取 Compose 项目目录失败")
+                .with_detail(error.to_string()),
+        ),
+    }
+}
+
+/// 目标 Compose 项目是否已有 compose.yaml。
+pub fn compose_project_file_exists(user: &PreparedUser, project: &str) -> Result<bool, Problem> {
+    if !compose_project_dir_exists(user, project)? {
+        return Ok(false);
+    }
+    compose_file_exists(&compose_dir(user, project))
+}
+/// 读取项目 compose.yaml（不跟随符号链接，限制 128 KiB）。
+pub fn read_compose_yaml(user: &PreparedUser, project: &str) -> Result<String, Problem> {
+    if !compose_project_file_exists(user, project)? {
+        return Err(Problem::new(
+            codes::RUNTIME_COMPOSE_NOT_FOUND,
+            "Compose 项目缺少 compose.yaml",
+        )
+        .with_detail(project.to_owned()));
+    }
+    let path = compose_dir(user, project).join("compose.yaml");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW);
+    let file = options.open(&path).map_err(|error| {
+        Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "打开 compose.yaml 失败")
+            .with_detail(error.to_string())
+    })?;
+    let mut text = String::new();
+    file.take(131_073)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            Problem::new(codes::RUNTIME_ROOTLESS_SETUP, "读取 compose.yaml 失败")
+                .with_detail(error.to_string())
+        })?;
+    if text.len() > 131_072 {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "compose.yaml 超过 128 KiB 上限",
+        ));
+    }
+    Ok(text)
+}
+
 fn compose_file_exists(dir: &Path) -> Result<bool, Problem> {
     let path = dir.join("compose.yaml");
     match std::fs::symlink_metadata(&path) {

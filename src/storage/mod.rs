@@ -401,6 +401,7 @@ pub fn ensure_fs_uuid_present(
     host: &dyn HostFs,
     devices: &[StableDeviceId],
     fs_uuid: &str,
+    probed_uuids: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), Problem> {
     if devices.is_empty() {
         return Err(Problem::new(
@@ -409,7 +410,7 @@ pub fn ensure_fs_uuid_present(
         ));
     }
     let link = format!("/dev/disk/by-uuid/{fs_uuid}");
-    if !host.exists(&link) {
+    if !host.exists(&link) && !probed_uuids.values().any(|uuid| uuid == fs_uuid) {
         return Err(Problem::new(
             codes::STORAGE_DEVICE_UNKNOWN,
             "找不到该文件系统 UUID 对应的设备",
@@ -432,10 +433,15 @@ pub fn ensure_fs_uuid_present(
                 .iter()
                 .map(|partition| partition.name.clone()),
         );
-        if !names
+        let matched_by_sys = names
             .iter()
-            .any(|name| by_uuid.get(name).is_some_and(|uuid| uuid == fs_uuid))
-        {
+            .any(|name| by_uuid.get(name).is_some_and(|uuid| uuid == fs_uuid));
+        // 未挂载的 Btrfs 多设备文件系统不会出现在 /sys/fs/btrfs；使用 blkid
+        // 逐设备探测的 UUID 作为回退，仍保证每个成员都与目标 UUID 一致。
+        let matched_by_probe = probed_uuids
+            .get(&device.as_path())
+            .is_some_and(|uuid| uuid == fs_uuid);
+        if !matched_by_sys && !matched_by_probe {
             return Err(Problem::new(
                 codes::STORAGE_DEVICE_UNKNOWN,
                 "文件系统 UUID 与所选设备不匹配",

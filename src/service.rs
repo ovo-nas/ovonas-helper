@@ -3506,6 +3506,20 @@ fn consume_ticket(
 // ---------------------------------------------------------------------------
 
 /// 高危操作的独立检查回调：返回本次执行需要跳过的步骤。
+async fn probe_device_uuids(
+    state: &HelperState,
+    devices: &[ovonas_common::rpc::StorageDeviceId],
+) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for device in devices {
+        if let Some(uuid) = storage::probe_fs_uuid(state.executor.as_ref(), &device.as_path()).await
+        {
+            map.insert(device.as_path(), uuid);
+        }
+    }
+    map
+}
+
 type VerifyFn =
     Box<dyn FnOnce(&storage::StorageScan, &dyn HostFs) -> Result<SkipRules, Problem> + Send>;
 
@@ -3909,11 +3923,12 @@ async fn import_pool(
     let mount_path = params.mount_path.clone();
     let members = plan.devices.clone();
     let fs_uuid = plan.fs_uuid.clone();
+    let probed = probe_device_uuids(state, &params.devices).await;
     let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
         prepare_mount_point(&verify_mount, scan, host)?;
         // 独立确认"已有文件系统 UUID"确实在所选设备上：Core 不能在授权后换一个 UUID。
-        ensure_fs_uuid_present(scan, host, &members, &fs_uuid)?;
+        ensure_fs_uuid_present(scan, host, &members, &fs_uuid, &probed)?;
         for device in &members {
             ensure_device_unlocked(scan, host, device)?;
         }
@@ -3970,10 +3985,11 @@ async fn mount_pool(
 
     let mount_path = params.mount_path.clone();
     let fs_uuid = plan.fs_uuid.clone();
+    let probed = probe_device_uuids(state, &params.devices).await;
     let verify_mount = mount_path.clone();
     let verify: VerifyFn = Box::new(move |scan, host| {
         prepare_mount_point(&verify_mount, scan, host)?;
-        ensure_fs_uuid_present(scan, host, &devices, &fs_uuid)?;
+        ensure_fs_uuid_present(scan, host, &devices, &fs_uuid, &probed)?;
         for device in &devices {
             ensure_device_unlocked(scan, host, device)?;
         }
@@ -4063,7 +4079,8 @@ async fn auto_mount_pool(
         }
     } else {
         prepare_mount_point(&mount_path, &scan, state.host.as_ref())?;
-        ensure_fs_uuid_present(&scan, state.host.as_ref(), &devices, &fs_uuid)?;
+        let probed = probe_device_uuids(state, &params.devices).await;
+        ensure_fs_uuid_present(&scan, state.host.as_ref(), &devices, &fs_uuid, &probed)?;
         for device in &devices {
             ensure_device_unlocked(&scan, state.host.as_ref(), device)?;
         }

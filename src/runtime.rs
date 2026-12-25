@@ -3016,7 +3016,9 @@ pub async fn list_compose_projects(
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if crate::commands::validate_project_name(&name).is_err() {
+            if crate::commands::validate_project_name(&name).is_err()
+                || name.starts_with(ovonas_common::app::APP_PROJECT_PREFIX)
+            {
                 continue;
             }
             if !matches!(compose_file_exists(&entry.path()), Ok(true)) {
@@ -3043,7 +3045,9 @@ pub async fn list_compose_projects(
         let Some(project) = container.project.clone() else {
             continue;
         };
-        if crate::commands::validate_project_name(&project).is_err() {
+        if crate::commands::validate_project_name(&project).is_err()
+            || project.starts_with(ovonas_common::app::APP_PROJECT_PREFIX)
+        {
             continue;
         }
         let entry = projects
@@ -3087,8 +3091,44 @@ pub async fn compose_action(
     action: ComposeAction,
     compose_yaml: Option<&str>,
 ) -> Result<ComposeOutcome, Problem> {
+    compose_action_inner(executor, user, project, action, compose_yaml, false).await
+}
+
+/// 应用商店专用入口：允许操作 `ovonas-app-*` 保留项目，仅供已通过应用票据校验的 Handler 调用。
+pub async fn compose_action_app(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    project: &str,
+    action: ComposeAction,
+    compose_yaml: Option<&str>,
+) -> Result<ComposeOutcome, Problem> {
+    compose_action_inner(executor, user, project, action, compose_yaml, true).await
+}
+
+/// 清理失败安装留下的应用项目目录（仅在无可用容器清理路径时作为兜底）。
+pub fn discard_compose_project(user: &PreparedUser, project: &str) -> Result<bool, Problem> {
     crate::commands::validate_project_name(project)
         .map_err(|p| Problem::new(codes::VALIDATION, "项目名不合法").with_detail(p.to_string()))?;
+    remove_runtime_relative(&user.home, &["compose", project])
+}
+
+async fn compose_action_inner(
+    executor: &dyn CommandExecutor,
+    user: &PreparedUser,
+    project: &str,
+    action: ComposeAction,
+    compose_yaml: Option<&str>,
+    allow_reserved: bool,
+) -> Result<ComposeOutcome, Problem> {
+    crate::commands::validate_project_name(project)
+        .map_err(|p| Problem::new(codes::VALIDATION, "项目名不合法").with_detail(p.to_string()))?;
+    if !allow_reserved && project.starts_with(ovonas_common::app::APP_PROJECT_PREFIX) {
+        return Err(Problem::new(
+            codes::FORBIDDEN,
+            "商店应用项目由应用商店管理，不能通过运行时 Compose 接口修改",
+        )
+        .with_detail(project.to_owned()));
+    }
     if compose_yaml.is_some() && action != ComposeAction::Up {
         return Err(Problem::new(
             codes::VALIDATION,

@@ -1562,6 +1562,8 @@ async fn app_deploy(
             "compose_sha256": computed,
         }),
     )?;
+    user.ensure_service_enabled()?;
+    let mut old_compose: Option<String> = None;
     match action {
         AppDispatchAction::Install => {
             if crate::runtime::compose_project_dir_exists(&user, &params.project)? {
@@ -1585,9 +1587,10 @@ async fn app_deploy(
                 )
                 .with_detail(params.project));
             }
+            old_compose = Some(crate::runtime::read_compose_yaml(&user, &params.project)?);
             // 先按旧 Compose 停止并移除容器/网络（命名卷保留），避免
             // podman-compose 1.0.x 对已存在同名容器直接 up 失败。
-            crate::runtime::compose_action(
+            crate::runtime::compose_action_app(
                 state.executor.as_ref(),
                 &user,
                 &params.project,
@@ -1601,7 +1604,7 @@ async fn app_deploy(
             })?;
         }
     }
-    match crate::runtime::compose_action(
+    match crate::runtime::compose_action_app(
         state.executor.as_ref(),
         &user,
         &params.project,
@@ -1633,6 +1636,51 @@ async fn app_deploy(
             }))
         }
         Err(problem) => {
+            let final_problem = if let Some(old) = old_compose {
+                // 更新失败：尽力停止半启动的新版本并用旧 Compose 恢复。
+                let _ = crate::runtime::compose_action_app(
+                    state.executor.as_ref(),
+                    &user,
+                    &params.project,
+                    ComposeAction::Down,
+                    None,
+                )
+                .await;
+                match crate::runtime::compose_action_app(
+                    state.executor.as_ref(),
+                    &user,
+                    &params.project,
+                    ComposeAction::Up,
+                    Some(&old),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        Problem::new(codes::RUNTIME_COMMAND_FAILED, "应用更新失败，已恢复旧版本")
+                            .with_detail(problem.to_string())
+                    }
+                    Err(rollback) => Problem::new(
+                        codes::RUNTIME_COMMAND_FAILED,
+                        "应用更新失败且恢复旧版本失败",
+                    )
+                    .with_detail(format!("更新：{problem}；回滚：{rollback}")),
+                }
+            } else {
+                // 安装失败：停止可能半启动的容器并清理项目目录，避免留下冲突残留。
+                if crate::runtime::compose_action_app(
+                    state.executor.as_ref(),
+                    &user,
+                    &params.project,
+                    ComposeAction::Remove,
+                    None,
+                )
+                .await
+                .is_err()
+                {
+                    let _ = crate::runtime::discard_compose_project(&user, &params.project);
+                }
+                problem
+            };
             audit_rpc(
                 state,
                 request_id,
@@ -1642,10 +1690,10 @@ async fn app_deploy(
                     "user_id": params.user_id,
                     "app_id": params.app_id,
                     "project": params.project,
-                    "code": problem.code,
+                    "code": final_problem.code,
                 })),
             );
-            Err(problem)
+            Err(final_problem)
         }
     }
 }
@@ -1683,7 +1731,7 @@ async fn app_uninstall(
             "project": params.project,
         }),
     )?;
-    match crate::runtime::compose_action(
+    match crate::runtime::compose_action_app(
         state.executor.as_ref(),
         &user,
         &params.project,

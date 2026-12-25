@@ -90,23 +90,16 @@ fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         // O_NOFOLLOW：拒绝被替换成指向其它文件的符号链接。
-        options.mode(0o660).custom_flags(0o400000);
+        options.mode(0o620).custom_flags(0o400000);
     }
     let file = options.open(path)?;
     #[cfg(unix)]
     {
         use std::os::fd::AsFd as _;
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = file.metadata()?.permissions();
-        let mut mode = 0o660;
-        // 文件若由 root 创建，需让 nas 组可追加；目录已是 root:nas 0750。
+        // 只调整属组到 nas，不把部署预置的 0620 放宽成 0660（Core 仍应只写不可读）。
         if let Ok(Some(group)) = nix::unistd::Group::from_name("nas") {
             let _ = nix::unistd::fchown(file.as_fd(), None, Some(group.gid));
-        } else {
-            mode = 0o666;
         }
-        perms.set_mode(mode);
-        let _ = file.set_permissions(perms);
     }
     Ok(file)
 }

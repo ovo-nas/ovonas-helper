@@ -417,11 +417,15 @@ fn map_nix(error: nix::Error, context: &str) -> Problem {
 }
 
 fn map_io(error: io::Error, context: &str) -> Problem {
-    let code = match error.kind() {
-        io::ErrorKind::NotFound => codes::FILE_NOT_FOUND,
-        io::ErrorKind::PermissionDenied => codes::FORBIDDEN,
-        io::ErrorKind::AlreadyExists => codes::FILE_CONFLICT,
-        _ => codes::FILE_IO_ERROR,
+    let code = if error.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+        codes::FILE_PATH_INVALID
+    } else {
+        match error.kind() {
+            io::ErrorKind::NotFound => codes::FILE_NOT_FOUND,
+            io::ErrorKind::PermissionDenied => codes::FORBIDDEN,
+            io::ErrorKind::AlreadyExists => codes::FILE_CONFLICT,
+            _ => codes::FILE_IO_ERROR,
+        }
     };
     Problem::new(code, context.to_owned()).with_detail(error.to_string())
 }
@@ -813,10 +817,10 @@ pub fn rename(params: FileRenameParams) -> Result<FileOperationResult, Problem> 
     let _op = op_guard();
     ensure_no_leases(&params.mount_path, &params.from)?;
     ensure_no_leases(&params.mount_path, &params.to)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
     let root = open_root(&params.mount_path)?;
     let (from_parent, from_name) = open_parent(&root, &from_components)?;
     let (to_parent, to_name) = open_parent(&root, &to_components)?;
-    let _guard = CredentialGuard::enter(&params.identity)?;
 
     if !params.overwrite {
         match fstatat(
@@ -890,12 +894,14 @@ pub fn trash(params: FileTrashParams) -> Result<FileOperationResult, Problem> {
     let components = relative_components(&params.path)?;
     let _op = op_guard();
     ensure_no_leases(&params.mount_path, &params.path)?;
+    let _guard = CredentialGuard::enter(&params.identity)?;
     let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     if components.first().is_some_and(|first| first == TRASH_DIR) {
         return Err(Problem::new(codes::FORBIDDEN, "不能直接操作回收站目录"));
     }
 
     let stat = stat_at(&parent, &name)?;
+    drop(_guard);
 
     // 回收站目录以 root 准备，再 chown 给目标用户；之后以目标用户身份 rename。
     let (trash_dir, meta_dir) = prepare_trash(&params.mount_path, &params.identity)?;
@@ -1074,6 +1080,11 @@ fn remove_tree_at(parent: &File, name: &str, depth: u32) -> Result<(), Problem> 
     if depth > 64 {
         return Err(Problem::new(codes::FILE_PATH_INVALID, "目录嵌套过深"));
     }
+    let parent_dev = fstat(parent.as_fd())
+        .map_err(|error| map_nix(error, "检查父目录"))?
+        .st_dev;
+    let parent_mnt =
+        crate::paths::mount_id_fd(parent).map_err(|error| map_io(error, "读取父目录挂载点"))?;
     let stat = match fstatat(parent.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(nix::Error::ENOENT) => {
@@ -1081,6 +1092,23 @@ fn remove_tree_at(parent: &File, name: &str, depth: u32) -> Result<(), Problem> 
         }
         Err(error) => return Err(map_nix(error, "检查目标")),
     };
+    if stat.st_dev != parent_dev {
+        return Err(
+            Problem::new(codes::FILE_PATH_INVALID, "目标包含挂载点，拒绝递归删除")
+                .with_detail(name.to_owned()),
+        );
+    }
+    if let Some(parent_mnt) = parent_mnt {
+        if let Some(child_mnt) = crate::paths::mount_id_at(parent, name)
+            .map_err(|error| map_io(error, "读取目标挂载点"))?
+            && child_mnt != parent_mnt
+        {
+            return Err(
+                Problem::new(codes::FILE_PATH_INVALID, "目标包含挂载点，拒绝递归删除")
+                    .with_detail(name.to_owned()),
+            );
+        }
+    }
     if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFDIR {
         let fd = openat(
             parent.as_fd(),
@@ -1442,13 +1470,16 @@ pub fn purge_batch(params: FilePurgeBatchParams) -> Result<FileOperationResult, 
     })();
     if let Err(problem) = stage_result {
         for item in staged.into_iter().rev() {
-            if CredentialGuard::enter(&item.identity).is_ok() {
-                let _ = rustix::fs::renameat(
+            if CredentialGuard::enter(&item.identity).is_ok()
+                && let Err(error) = rustix::fs::renameat_with(
                     item.parent.as_fd(),
                     item.temp_name.as_str(),
                     item.parent.as_fd(),
                     item.original_name.as_str(),
-                );
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )
+            {
+                tracing::warn!(%error, path = %item.original_name, "回滚暂存项失败，保留暂存文件");
             }
         }
         return Err(problem);
@@ -1516,8 +1547,8 @@ pub fn write_open(
     let _op = op_guard();
     let session_id = uuid::Uuid::new_v4().to_string();
     let mut lease = LeaseGuard::new(&params.mount_path, &params.path, &session_id)?;
-    let (parent, final_name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
+    let (parent, final_name) = open_parent(&open_root(&params.mount_path)?, &components)?;
 
     if !params.overwrite {
         match fstatat(
@@ -1549,7 +1580,14 @@ pub fn write_open(
 
     let mut table = sessions.lock();
     FileSessions::cleanup(&mut table);
-    FileSessions::can_open(&table, params.identity.user_id)?;
+    if let Err(problem) = FileSessions::can_open(&table, params.identity.user_id) {
+        let _ = nix::unistd::unlinkat(
+            parent.as_fd(),
+            temp_name.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+        return Err(problem);
+    }
     table.writes.insert(
         session_id.clone(),
         Arc::new(Mutex::new(WriteSession {
@@ -1714,8 +1752,8 @@ pub fn read_open(
 ) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
     let components = relative_components(&params.path)?;
-    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
+    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
     // 先以不跟随符号链接的方式确认类型，避免对 FIFO 等特殊文件执行阻塞式 open。
     let before = stat_at(&parent, &name)?;
     if SFlag::from_bits_truncate(before.st_mode) != SFlag::S_IFREG {
@@ -2098,6 +2136,7 @@ mod tests {
             error.code == codes::FILE_IO_ERROR
                 || error.code == codes::INTERNAL
                 || error.code == codes::FORBIDDEN
+                || error.code == codes::FILE_PATH_INVALID
         );
         assert!(dir.path().join("a.txt").exists());
     }
@@ -2141,6 +2180,67 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn write_open_limit_does_not_leak_temporary_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        let identity = identity();
+        let sessions = FileSessions::default();
+        let mut opened = Vec::new();
+        for index in 0..SESSION_PER_USER_MAX {
+            let result = write_open(
+                FileWriteOpenParams {
+                    pool_id: "pool-1".to_owned(),
+                    mount_path: mount_path.clone(),
+                    path: format!("file-{index}.bin"),
+                    overwrite: true,
+                    mode: None,
+                    identity: identity.clone(),
+                },
+                &sessions,
+            )
+            .expect("open within limit");
+            let FileOperationResult::WriteOpen(open) = result else {
+                panic!("write open");
+            };
+            opened.push(open.session_id);
+        }
+        let error = write_open(
+            FileWriteOpenParams {
+                pool_id: "pool-1".to_owned(),
+                mount_path: mount_path.clone(),
+                path: "over-limit.bin".to_owned(),
+                overwrite: true,
+                mode: None,
+                identity: identity.clone(),
+            },
+            &sessions,
+        )
+        .expect_err("应超过单用户会话上限");
+        assert_eq!(error.code, codes::UNAVAILABLE);
+        let temp_count = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(UPLOAD_PREFIX)
+            })
+            .count();
+        assert_eq!(temp_count, SESSION_PER_USER_MAX);
+        for session_id in opened {
+            write_abort(
+                FileWriteAbortParams {
+                    session_id,
+                    user_id: identity.user_id,
+                },
+                &sessions,
+            )
+            .expect("abort");
+        }
     }
 
     #[test]

@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use nix::dir::Dir;
-use nix::fcntl::{AtFlags, OFlag, open, openat};
-use nix::sys::stat::{Mode, SFlag, fstatat};
+use nix::fcntl::{AtFlags, OFlag, openat};
+use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
 use nix::unistd::{Uid, User, getegid, geteuid};
 use ovonas_common::config::RuntimeConfig;
 use ovonas_common::error::{Problem, codes};
@@ -711,12 +711,17 @@ impl RuntimeSettings {
             None => user.home.clone(),
         };
         let target_cleanup_components = storage_cleanup_components(user.uid, new_root.is_some());
-        let old_cleanup_root = match user.prefs.storage_pool_root.as_deref() {
+        let old_pool_root = user.prefs.storage_pool_root.clone();
+        let old_cleanup_root = match old_pool_root.as_deref() {
             Some(root) => PathBuf::from(root),
             None => user.home.clone(),
         };
-        let old_cleanup_components =
-            storage_cleanup_components(user.uid, user.prefs.storage_pool_root.as_deref().is_some());
+        let old_cleanup_components = storage_cleanup_components(user.uid, old_pool_root.is_some());
+        // 旧存储位于池内时，只有该池根仍是当前挂载点才允许清理；防止卸载/换挂后误删同路径文件系统。
+        let old_cleanup_allowed = match old_pool_root.as_deref() {
+            Some(root) => !user.privileged || is_mount_point(root),
+            None => true,
+        };
         let unchanged = user.prefs.storage_pool_id == new_pool_id
             && user.prefs.storage_pool_root == new_root
             && target_storage == old_storage;
@@ -758,20 +763,26 @@ impl RuntimeSettings {
             }
             stop_all_containers(executor, &user).await?;
             // 等待所有容器真正进入停止态后再复制，避免复制到 stopping 中间状态。
+            let mut all_stopped = false;
             for _ in 0..20 {
-                let all_stopped = match list_containers_raw(executor, &user).await {
-                    Ok(list) => !list.items.iter().any(|item| {
+                if let Ok(list) = list_containers_raw(executor, &user).await {
+                    if !list.items.iter().any(|item| {
                         matches!(
                             item.state.as_str(),
                             "running" | "stopping" | "restarting" | "paused"
                         )
-                    }),
-                    Err(_) => true,
-                };
-                if all_stopped {
-                    break;
+                    }) {
+                        all_stopped = true;
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if !all_stopped {
+                return Err(Problem::new(
+                    codes::RUNTIME_COMMAND_FAILED,
+                    "等待用户态容器停止超时，已中止存储迁移",
+                ));
             }
             let context = user.context(None);
             let Some(output) = run_user(
@@ -824,13 +835,14 @@ impl RuntimeSettings {
         user.prefs.storage_pool_root = new_root;
         self.save_prefs(user.uid, &user.prefs)?;
         // 迁移成功后清理旧位置副本，避免磁盘重复占用；失败不影响已切换的新位置。
-        if old_exists
-            && old_storage != target_storage
-            && old_storage != target_data_home
-            && let Err(error) =
+        if old_exists && old_storage != target_storage && old_storage != target_data_home {
+            if !old_cleanup_allowed {
+                tracing::warn!("旧存储空间已不再挂载，跳过旧容器存储目录清理");
+            } else if let Err(error) =
                 remove_storage_path_no_follow(&old_cleanup_root, &old_cleanup_components)
-        {
-            tracing::warn!(%error, "清理旧容器存储目录失败（已切换新位置）");
+            {
+                tracing::warn!(%error, "清理旧容器存储目录失败（已切换新位置）");
+            }
         }
         Ok(user.preferences_view())
     }
@@ -913,7 +925,7 @@ fn runtime_cleanup_error(message: &str, error: impl std::fmt::Display) -> Proble
     Problem::new(codes::RUNTIME_ROOTLESS_SETUP, message).with_detail(error.to_string())
 }
 
-/// 基于受信目录 fd 递归删除，不跟随任何符号链接。
+/// 基于受信目录 fd 递归删除，不跟随任何符号链接，也拒绝进入嵌套挂载点。
 fn remove_runtime_tree_at(parent: &File, name: &str, depth: u32) -> Result<bool, Problem> {
     if depth > 64 {
         return Err(Problem::new(
@@ -921,11 +933,35 @@ fn remove_runtime_tree_at(parent: &File, name: &str, depth: u32) -> Result<bool,
             "运行时待清理目录嵌套过深",
         ));
     }
+    let parent_dev = fstat(parent.as_fd())
+        .map_err(|error| runtime_cleanup_error("检查待清理父目录失败", error))?
+        .st_dev;
+    let parent_mnt = crate::paths::mount_id_fd(parent)
+        .map_err(|error| runtime_cleanup_error("读取待清理父目录挂载点失败", error))?;
     let stat = match fstatat(parent.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(nix::Error::ENOENT) => return Ok(false),
         Err(error) => return Err(runtime_cleanup_error("检查待清理路径失败", error)),
     };
+    if stat.st_dev != parent_dev {
+        return Err(Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "待清理路径包含挂载点，拒绝递归删除",
+        )
+        .with_detail(name.to_owned()));
+    }
+    if let Some(parent_mnt) = parent_mnt {
+        if let Some(child_mnt) = crate::paths::mount_id_at(parent, name)
+            .map_err(|error| runtime_cleanup_error("读取待清理路径挂载点失败", error))?
+            && child_mnt != parent_mnt
+        {
+            return Err(Problem::new(
+                codes::RUNTIME_ROOTLESS_SETUP,
+                "待清理路径包含挂载点，拒绝递归删除",
+            )
+            .with_detail(name.to_owned()));
+        }
+    }
     if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFDIR {
         let fd = match openat(
             parent.as_fd(),
@@ -997,15 +1033,25 @@ fn remove_runtime_relative(base: &Path, components: &[&str]) -> Result<bool, Pro
             ));
         }
     }
-    let base_fd = match open(
-        base,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => File::from(fd),
-        Err(nix::Error::ENOENT) => return Ok(false),
-        Err(error) => return Err(runtime_cleanup_error("打开受信根目录失败", error)),
+    let base_text = base.to_str().ok_or_else(|| {
+        Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "受信根目录路径不是合法 UTF-8",
+        )
+        .with_detail(base.display().to_string())
+    })?;
+    let Some(base_fd) = crate::paths::open_dir_nofollow_optional(base_text).map_err(|problem| {
+        Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "打开受信根目录失败（拒绝符号链接）",
+        )
+        .with_detail(problem_text(&problem))
+    })?
+    else {
+        return Ok(false);
     };
+    let base_mnt = crate::paths::mount_id_fd(&base_fd)
+        .map_err(|error| runtime_cleanup_error("读取受信根目录挂载点失败", error))?;
     let mut dir = base_fd;
     for component in parents {
         let fd = match openat(
@@ -1024,6 +1070,18 @@ fn remove_runtime_relative(base: &Path, components: &[&str]) -> Result<bool, Pro
             }
         };
         dir = File::from(fd);
+        if let Some(base_mnt) = base_mnt {
+            if let Some(current_mnt) = crate::paths::mount_id_fd(&dir)
+                .map_err(|error| runtime_cleanup_error("读取中间目录挂载点失败", error))?
+                && current_mnt != base_mnt
+            {
+                return Err(Problem::new(
+                    codes::RUNTIME_ROOTLESS_SETUP,
+                    "待清理路径跨越挂载点，拒绝删除",
+                )
+                .with_detail(components.join("/")));
+            }
+        }
     }
     match fstatat(dir.as_fd(), *last, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => {
@@ -1204,6 +1262,14 @@ fn ensure_storage_pool_root(
         )
         .with_detail(root.to_owned()));
     }
+    // 从 `/` 起逐级 openat(O_NOFOLLOW)，确保池根中间没有符号链接。
+    let _root_fd = crate::paths::open_dir_nofollow(&normalized).map_err(|problem| {
+        Problem::new(
+            codes::RUNTIME_ROOTLESS_SETUP,
+            "存储空间路径包含符号链接或不可访问",
+        )
+        .with_detail(problem_text(&problem))
+    })?;
     if privileged {
         if !is_mount_point(root) {
             return Err(
@@ -1996,7 +2062,13 @@ pub async fn remove_all_containers(
 pub fn remove_user_state(settings: &RuntimeSettings, uid: u32) -> Result<(), Problem> {
     // 清理偏好与所选存储空间下的用户数据（仅在确认仍挂载且路径安全时删除）。
     let prefs_path = settings.state_dir.join("prefs").join(format!("{uid}.json"));
-    let prefs = read_stored_prefs_file(&prefs_path)?;
+    let prefs = match read_stored_prefs_file(&prefs_path) {
+        Ok(prefs) => prefs,
+        Err(error) => {
+            tracing::warn!(%error, "读取用户运行时偏好设置失败，跳过池内清理");
+            None
+        }
+    };
     let uid_text = uid.to_string();
     if let Some(root) = prefs.as_ref().and_then(|p| p.storage_pool_root.as_deref())
         && is_mount_point(root)
@@ -2007,8 +2079,11 @@ pub fn remove_user_state(settings: &RuntimeSettings, uid: u32) -> Result<(), Pro
             tracing::warn!(%error, "清理存储池内用户运行时目录失败");
         }
     }
-    if prefs.is_some() {
-        let _ = std::fs::remove_file(&prefs_path);
+    match std::fs::symlink_metadata(&prefs_path) {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+            let _ = std::fs::remove_file(&prefs_path);
+        }
+        _ => {}
     }
     for base in [&settings.state_dir, &settings.run_dir] {
         remove_runtime_relative(base, &[&uid_text]).map_err(|error| {
@@ -3398,6 +3473,28 @@ mod tests {
             .expect_err("不能跟随 compose 符号链接删除");
         assert_eq!(error.code, codes::RUNTIME_COMMAND_FAILED);
         assert!(victim.join("victim/keep").exists());
+    }
+
+    #[test]
+    fn remove_user_state_survives_corrupt_prefs_and_cleans_local_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(state.join("prefs")).expect("prefs dir");
+        std::fs::create_dir_all(state.join("4242")).expect("state uid dir");
+        std::fs::create_dir_all(run.join("4242")).expect("run uid dir");
+        let prefs = state.join("prefs").join("4242.json");
+        std::fs::write(&prefs, "{ broken json").expect("corrupt prefs");
+        let settings = RuntimeSettings::new(
+            state.clone(),
+            run.clone(),
+            dir.path().join("subuid"),
+            dir.path().join("subgid"),
+        );
+        remove_user_state(&settings, 4242).expect("损坏偏好也应继续清理");
+        assert!(!prefs.exists());
+        assert!(!state.join("4242").exists());
+        assert!(!run.join("4242").exists());
     }
 
     #[test]

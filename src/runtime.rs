@@ -3560,6 +3560,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_compose_rejects_reserved_app_project_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).expect("home");
+        let home_text = home.to_string_lossy().into_owned();
+        let user = test_user(&home_text, &home_text);
+        let executor = RecordingExecutor::new();
+        let error = compose_action(
+            &executor,
+            &user,
+            "ovonas-app-0123456789ab",
+            ComposeAction::Start,
+            None,
+        )
+        .await
+        .expect_err("保留前缀项目不能被通用 Compose 接口操作");
+        assert_eq!(error.code, codes::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn compose_remove_rejects_compose_symlink() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");

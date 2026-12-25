@@ -5,6 +5,7 @@
 //! 任何“已校验”假设：每次都重新解析文件、校验补丁、验证新配置。
 
 use std::io::Write as _;
+use std::os::fd::AsFd as _;
 use std::path::Path;
 
 use ovonas_common::config::Config;
@@ -77,11 +78,15 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), Problem> {
         ".{file_name}.tmp.{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let permissions = std::fs::metadata(path)
-        .map_err(|error| {
-            Problem::new(codes::INTERNAL, "无法读取配置文件属性").with_detail(error.to_string())
-        })?
-        .permissions();
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        Problem::new(codes::INTERNAL, "无法读取配置文件属性").with_detail(error.to_string())
+    })?;
+    let permissions = metadata.permissions();
+    #[cfg(unix)]
+    let (owner_uid, owner_gid, mode) = {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        (metadata.uid(), metadata.gid(), permissions.mode() & 0o7777)
+    };
 
     std::fs::copy(path, &backup).map_err(|error| {
         Problem::new(codes::INTERNAL, "配置备份失败").with_detail(error.to_string())
@@ -107,6 +112,19 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), Problem> {
         let mut file = options.open(&temporary)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
+        #[cfg(unix)]
+        {
+            // 保留原配置属主/属组（生产为 root:nas 0640），否则 Core 重启后无法读取。
+            nix::unistd::fchown(
+                file.as_fd(),
+                Some(nix::unistd::Uid::from_raw(owner_uid)),
+                Some(nix::unistd::Gid::from_raw(owner_gid)),
+            )
+            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+            nix::sys::stat::fchmod(file.as_fd(), nix::sys::stat::Mode::from_bits_truncate(mode))
+                .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        }
+        #[cfg(not(unix))]
         std::fs::set_permissions(&temporary, permissions)?;
         std::fs::rename(&temporary, path)?;
         Ok(())

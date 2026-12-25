@@ -576,6 +576,89 @@ fn open_root(mount_path: &str) -> Result<File, Problem> {
     crate::paths::open_dir_nofollow(mount_path)
 }
 
+fn user_root_folder(identity: &FileIdentity) -> Result<Option<String>, Problem> {
+    identity
+        .user_uuid
+        .as_deref()
+        .map(|raw| {
+            uuid::Uuid::parse_str(raw)
+                .map(|uuid| uuid.to_string())
+                .map_err(|_| Problem::new(codes::FILE_PATH_INVALID, "用户目录标识不合法"))
+        })
+        .transpose()
+}
+
+fn scoped_lease_path(identity: &FileIdentity, path: &str) -> Result<String, Problem> {
+    let trimmed = path.trim_matches('/');
+    let Some(folder) = user_root_folder(identity)? else {
+        return Ok(trimmed.to_owned());
+    };
+    Ok(if trimmed.is_empty() {
+        folder
+    } else {
+        format!("{folder}/{trimmed}")
+    })
+}
+
+/// 返回当前用户的个人根目录 fd（`<pool>/<user_uuid>`）。
+///
+/// * `identity.user_uuid == None` 时保持旧行为，直接使用池根（仅供历史测试/内部调用）；
+/// * `create == true` 时在池根创建 0700 个人目录；
+/// * `create == false` 且目录不存在时返回 `Ok(None)`，由调用方决定返回空列表或不存在。
+fn open_user_root(
+    root: &File,
+    identity: &FileIdentity,
+    create: bool,
+) -> Result<Option<File>, Problem> {
+    let Some(folder) = user_root_folder(identity)? else {
+        return root
+            .try_clone()
+            .map(Some)
+            .map_err(|error| map_io(error, "复制池根目录 fd"));
+    };
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let fd = match openat(root.as_fd(), folder.as_str(), flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(nix::Error::ENOENT) if create => {
+            match nix::sys::stat::mkdirat(
+                root.as_fd(),
+                folder.as_str(),
+                Mode::from_bits_truncate(0o700),
+            ) {
+                Ok(()) | Err(nix::Error::EEXIST) => {}
+                Err(error) => return Err(map_nix(error, "创建用户目录")),
+            }
+            openat(root.as_fd(), folder.as_str(), flags, Mode::empty())
+                .map_err(|error| map_nix(error, "打开用户目录"))?
+        }
+        Err(nix::Error::ENOENT) => return Ok(None),
+        Err(error) => return Err(map_nix(error, "打开用户目录")),
+    };
+    let dir = File::from(fd);
+    let stat = fstat(dir.as_fd()).map_err(|error| map_nix(error, "检查用户目录"))?;
+    if stat.st_uid != identity.uid {
+        return Err(Problem::new(
+            codes::FORBIDDEN,
+            "用户目录属主与当前用户不一致",
+        ));
+    }
+    fchmod(dir.as_fd(), Mode::from_bits_truncate(0o700))
+        .map_err(|error| map_nix(error, "设置用户目录权限"))?;
+    Ok(Some(dir))
+}
+
+fn open_scoped_parent(
+    root: &File,
+    identity: &FileIdentity,
+    logical: &[String],
+    create_root: bool,
+) -> Result<(File, String), Problem> {
+    let Some(base) = open_user_root(root, identity, create_root)? else {
+        return Err(Problem::new(codes::FILE_NOT_FOUND, "用户目录不存在"));
+    };
+    open_parent(&base, logical)
+}
+
 fn open_dir_chain(root: &File, components: &[String]) -> Result<File, Problem> {
     let mut current = root
         .try_clone()
@@ -688,7 +771,17 @@ pub fn list(params: FileListParams) -> Result<FileOperationResult, Problem> {
     let components = relative_components(&params.path)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
     let root = open_root(&params.mount_path)?;
-    let directory = open_dir_chain(&root, &components)?;
+    let Some(base) = open_user_root(&root, &params.identity, false)? else {
+        return Ok(FileOperationResult::Listing(FileListResult {
+            pool_id: params.pool_id,
+            path: params.path,
+            entries: Vec::new(),
+            total: 0,
+            next_offset: None,
+            truncated: false,
+        }));
+    };
+    let directory = open_dir_chain(&base, &components)?;
 
     let mut entries = Vec::new();
     let mut total = 0u64;
@@ -756,11 +849,14 @@ pub fn stat(params: FileStatParams) -> Result<FileOperationResult, Problem> {
     let components = relative_components(&params.path)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
     let root = open_root(&params.mount_path)?;
+    let Some(base) = open_user_root(&root, &params.identity, false)? else {
+        return Err(Problem::new(codes::FILE_NOT_FOUND, "用户目录不存在"));
+    };
     if components.is_empty() {
-        let stat = stat_at(&root, ".")?;
+        let stat = stat_at(&base, ".")?;
         return Ok(FileOperationResult::Entry(entry_from_stat("", &stat, None)));
     }
-    let (parent, name) = open_parent(&root, &components)?;
+    let (parent, name) = open_parent(&base, &components)?;
     let stat = stat_at(&parent, &name)?;
     let link = link_target(&parent, &name, &stat);
     Ok(FileOperationResult::Entry(entry_from_stat(
@@ -785,10 +881,15 @@ pub fn mkdir(params: FileMkdirParams) -> Result<FileOperationResult, Problem> {
     } else {
         format!("{}/{}", params.parent.trim_matches('/'), name)
     };
-    ensure_no_leases(&params.mount_path, &target)?;
+    ensure_no_leases(
+        &params.mount_path,
+        &scoped_lease_path(&params.identity, &target)?,
+    )?;
     let _guard = CredentialGuard::enter(&params.identity)?;
     let root = open_root(&params.mount_path)?;
-    let parent = open_dir_chain(&root, &parents)?;
+    let base = open_user_root(&root, &params.identity, true)?
+        .ok_or_else(|| Problem::new(codes::FILE_NOT_FOUND, "用户目录不存在"))?;
+    let parent = open_dir_chain(&base, &parents)?;
 
     nix::sys::stat::mkdirat(
         parent.as_fd(),
@@ -815,12 +916,21 @@ pub fn rename(params: FileRenameParams) -> Result<FileOperationResult, Problem> 
         ));
     }
     let _op = op_guard();
-    ensure_no_leases(&params.mount_path, &params.from)?;
-    ensure_no_leases(&params.mount_path, &params.to)?;
+    ensure_no_leases(
+        &params.mount_path,
+        &scoped_lease_path(&params.identity, &params.from)?,
+    )?;
+    ensure_no_leases(
+        &params.mount_path,
+        &scoped_lease_path(&params.identity, &params.to)?,
+    )?;
     let _guard = CredentialGuard::enter(&params.identity)?;
     let root = open_root(&params.mount_path)?;
-    let (from_parent, from_name) = open_parent(&root, &from_components)?;
-    let (to_parent, to_name) = open_parent(&root, &to_components)?;
+    let Some(base) = open_user_root(&root, &params.identity, false)? else {
+        return Err(Problem::new(codes::FILE_NOT_FOUND, "用户目录不存在"));
+    };
+    let (from_parent, from_name) = open_parent(&base, &from_components)?;
+    let (to_parent, to_name) = open_parent(&base, &to_components)?;
 
     if !params.overwrite {
         match fstatat(
@@ -893,9 +1003,13 @@ pub fn trash(params: FileTrashParams) -> Result<FileOperationResult, Problem> {
     validate_mount(&params.mount_path)?;
     let components = relative_components(&params.path)?;
     let _op = op_guard();
-    ensure_no_leases(&params.mount_path, &params.path)?;
+    ensure_no_leases(
+        &params.mount_path,
+        &scoped_lease_path(&params.identity, &params.path)?,
+    )?;
     let _guard = CredentialGuard::enter(&params.identity)?;
-    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    let root = open_root(&params.mount_path)?;
+    let (parent, name) = open_scoped_parent(&root, &params.identity, &components, false)?;
     if components.first().is_some_and(|first| first == TRASH_DIR) {
         return Err(Problem::new(codes::FORBIDDEN, "不能直接操作回收站目录"));
     }
@@ -1247,8 +1361,11 @@ pub fn trash_restore(params: FileTrashRestoreParams) -> Result<FileOperationResu
     if components.is_empty() {
         return Err(Problem::new(codes::FILE_PATH_INVALID, "不能恢复到池根"));
     }
-    ensure_no_leases(&params.mount_path, &original_path)?;
-    let (parent, original_name) = open_parent(&root, &components)?;
+    ensure_no_leases(
+        &params.mount_path,
+        &scoped_lease_path(&params.identity, &original_path)?,
+    )?;
+    let (parent, original_name) = open_scoped_parent(&root, &params.identity, &components, true)?;
     if fstatat(
         parent.as_fd(),
         original_name.as_str(),
@@ -1358,10 +1475,10 @@ fn remove_live_path(mount_path: &str, identity: &FileIdentity, path: &str) -> Re
         return Err(Problem::new(codes::FILE_PATH_INVALID, "不能永久删除池根"));
     }
     let _op = op_guard();
-    ensure_no_leases(mount_path, path)?;
+    ensure_no_leases(mount_path, &scoped_lease_path(identity, path)?)?;
     let _guard = CredentialGuard::enter(identity)?;
     let root = open_root(mount_path)?;
-    let (parent, name) = open_parent(&root, &components)?;
+    let (parent, name) = open_scoped_parent(&root, identity, &components, false)?;
     remove_tree_at(&parent, &name, 0)?;
     Ok(())
 }
@@ -1387,7 +1504,10 @@ pub fn validate_purge_batch(params: &FilePurgeBatchParams) -> Result<(), Problem
             return Err(Problem::new(codes::FILE_PATH_INVALID, "不能永久删除池根"));
         }
         let normalized = components.join("/");
-        ensure_no_leases(&item.mount_path, &normalized)?;
+        ensure_no_leases(
+            &item.mount_path,
+            &scoped_lease_path(&params.identity, &normalized)?,
+        )?;
         by_mount
             .entry(item.mount_path.trim_end_matches('/').to_owned())
             .or_default()
@@ -1416,7 +1536,7 @@ pub fn validate_purge_batch(params: &FilePurgeBatchParams) -> Result<(), Problem
         let _guard = CredentialGuard::enter(&params.identity)?;
         let root = open_root(&item.mount_path)?;
         let components: Vec<String> = normalized.split('/').map(str::to_owned).collect();
-        let (parent, name) = open_parent(&root, &components)?;
+        let (parent, name) = open_scoped_parent(&root, &params.identity, &components, false)?;
         match fstatat(parent.as_fd(), name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(_) => {}
             Err(nix::Error::ENOENT) => {
@@ -1449,7 +1569,8 @@ pub fn purge_batch(params: FilePurgeBatchParams) -> Result<FileOperationResult, 
             let components = relative_components(&item.path)?;
             let _guard = CredentialGuard::enter(&params.identity)?;
             let root = open_root(&item.mount_path)?;
-            let (parent, original_name) = open_parent(&root, &components)?;
+            let (parent, original_name) =
+                open_scoped_parent(&root, &params.identity, &components, false)?;
             let temp_name = format!("{PURGE_PREFIX}{}", uuid::Uuid::new_v4().simple());
             rustix::fs::renameat_with(
                 parent.as_fd(),
@@ -1546,9 +1667,11 @@ pub fn write_open(
     }
     let _op = op_guard();
     let session_id = uuid::Uuid::new_v4().to_string();
-    let mut lease = LeaseGuard::new(&params.mount_path, &params.path, &session_id)?;
+    let lease_path = scoped_lease_path(&params.identity, &params.path)?;
+    let mut lease = LeaseGuard::new(&params.mount_path, &lease_path, &session_id)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
-    let (parent, final_name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    let root = open_root(&params.mount_path)?;
+    let (parent, final_name) = open_scoped_parent(&root, &params.identity, &components, true)?;
 
     if !params.overwrite {
         match fstatat(
@@ -1753,7 +1876,8 @@ pub fn read_open(
     validate_mount(&params.mount_path)?;
     let components = relative_components(&params.path)?;
     let _guard = CredentialGuard::enter(&params.identity)?;
-    let (parent, name) = open_parent(&open_root(&params.mount_path)?, &components)?;
+    let root = open_root(&params.mount_path)?;
+    let (parent, name) = open_scoped_parent(&root, &params.identity, &components, false)?;
     // 先以不跟随符号链接的方式确认类型，避免对 FIFO 等特殊文件执行阻塞式 open。
     let before = stat_at(&parent, &name)?;
     if SFlag::from_bits_truncate(before.st_mode) != SFlag::S_IFREG {
@@ -1876,11 +2000,72 @@ mod tests {
             gid: getegid().as_raw(),
             groups: Vec::new(),
             username: Some("tester".to_owned()),
+            user_uuid: None,
         }
     }
 
     fn mount(dir: &tempfile::TempDir) -> String {
         dir.path().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn file_operations_are_scoped_to_user_uuid_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_path = mount(&dir);
+        let uuid_a = uuid::Uuid::new_v4().to_string();
+        let uuid_b = uuid::Uuid::new_v4().to_string();
+        let mut alice = identity();
+        alice.user_uuid = Some(uuid_a.clone());
+        let mut bob = identity();
+        bob.user_uuid = Some(uuid_b.clone());
+
+        let created = mkdir(FileMkdirParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            parent: String::new(),
+            name: "docs".to_owned(),
+            identity: alice.clone(),
+        })
+        .expect("mkdir in user root");
+        assert!(matches!(created, FileOperationResult::Entry(_)));
+        assert!(dir.path().join(&uuid_a).join("docs").is_dir());
+        assert!(!dir.path().join("docs").exists());
+
+        let FileOperationResult::Listing(listing) = list(FileListParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            path: String::new(),
+            offset: 0,
+            limit: Some(100),
+            identity: alice.clone(),
+        })
+        .expect("list own root") else {
+            panic!("listing");
+        };
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "docs");
+
+        let FileOperationResult::Listing(other) = list(FileListParams {
+            pool_id: "pool-1".to_owned(),
+            mount_path: mount_path.clone(),
+            path: String::new(),
+            offset: 0,
+            limit: Some(100),
+            identity: bob.clone(),
+        })
+        .expect("list other root") else {
+            panic!("listing");
+        };
+        assert!(other.entries.is_empty(), "不能看到其他用户的目录");
+        assert!(
+            stat(FileStatParams {
+                pool_id: "pool-1".to_owned(),
+                mount_path: mount_path.clone(),
+                path: "docs".to_owned(),
+                identity: bob,
+            })
+            .is_err()
+        );
     }
 
     #[test]

@@ -3792,9 +3792,12 @@ fn apply_pool_root_owner(mount_path: &str, root_uid: Option<u32>, root_gid: Opti
         tracing::warn!(mount_path, uid, gid, %error, "设置池根目录属主失败");
         return;
     }
-    if let Err(error) =
-        nix::sys::stat::fchmod(dir.as_fd(), nix::sys::stat::Mode::from_bits_truncate(0o750))
-    {
+    // 池根是 ovoNAS 管理的共享入口：所有映射用户需要能浏览顶层文件夹并创建自己的
+    // 顶层条目；sticky 位阻止普通用户删除/改名他人条目（目录内部仍按 Unix 权限）。
+    if let Err(error) = nix::sys::stat::fchmod(
+        dir.as_fd(),
+        nix::sys::stat::Mode::from_bits_truncate(0o1777),
+    ) {
         tracing::warn!(mount_path, %error, "设置池根目录权限失败");
     }
 }

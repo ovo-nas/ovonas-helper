@@ -35,6 +35,7 @@ fn state(dir: &std::path::Path) -> Arc<HelperState> {
             dir.join("subuid"),
             dir.join("subgid"),
         ),
+        network: Default::default(),
     })
 }
 
@@ -165,6 +166,7 @@ fn locked_state_with(max_failures: u32, dir: &std::path::Path) -> Arc<HelperStat
             dir.join("subuid"),
             dir.join("subgid"),
         ),
+        network: Default::default(),
     })
 }
 

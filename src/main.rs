@@ -73,29 +73,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!(%error, "确保 setup token 失败");
     }
     let identity = IdentityMap::load(config.helper.identity_map.clone())?;
-    let state = Arc::new(HelperState::with_system(
-        build_verifier(&config),
-        tickets,
-        audit.clone(),
-        AuthThrottle::new(
-            config.auth.login_max_failures,
-            std::time::Duration::from_secs(
-                u64::try_from(config.auth.lockout_minutes.max(1)).unwrap_or(15) * 60,
+    let network_settings = ovonas_helper::network_config::NetworkSettings {
+        core_gid: nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(config.helper.core_uid))
+            .ok()
+            .flatten()
+            .map(|user| user.gid.as_raw()),
+        ..ovonas_helper::network_config::NetworkSettings::default()
+    };
+    let state = Arc::new(
+        HelperState::with_system(
+            build_verifier(&config),
+            tickets,
+            audit.clone(),
+            AuthThrottle::new(
+                config.auth.login_max_failures,
+                std::time::Duration::from_secs(
+                    u64::try_from(config.auth.lockout_minutes.max(1)).unwrap_or(15) * 60,
+                ),
             ),
-        ),
-        identity,
-        SmbSettings {
-            config_dir: config.shares.smb_config_dir.clone(),
-            include_file: config.shares.smb_include_file.clone(),
-            workgroup: config.shares.smb_workgroup.clone(),
-        },
-        NfsSettings {
-            exports_dir: config.shares.nfs_exports_dir.clone(),
-            exports_file: config.shares.nfs_exports_file.clone(),
-        },
-        args.config.clone(),
-        ovonas_helper::runtime::RuntimeSettings::from_config(&config.runtime),
-    ));
+            identity,
+            SmbSettings {
+                config_dir: config.shares.smb_config_dir.clone(),
+                include_file: config.shares.smb_include_file.clone(),
+                workgroup: config.shares.smb_workgroup.clone(),
+            },
+            NfsSettings {
+                exports_dir: config.shares.nfs_exports_dir.clone(),
+                exports_file: config.shares.nfs_exports_file.clone(),
+            },
+            args.config.clone(),
+            ovonas_helper::runtime::RuntimeSettings::from_config(&config.runtime),
+        )
+        .with_network_settings(network_settings),
+    );
+    ovonas_helper::network_config::resume_pending(&state.network, state.executor.clone());
 
     tracing::info!(
         version = ovonas_common::VERSION,

@@ -77,6 +77,8 @@ pub struct HelperState {
     pub config_path: std::path::PathBuf,
     /// 用户态 Podman 路径（按映射 Linux 用户隔离）。
     pub runtime: crate::runtime::RuntimeSettings,
+    /// 网络配置目录、commit-confirm 快照与 sysctl 路径。
+    pub network: crate::network_config::NetworkSettings,
 }
 
 impl HelperState {
@@ -108,7 +110,18 @@ impl HelperState {
             nfs,
             config_path,
             runtime,
+            network: crate::network_config::NetworkSettings::default(),
         }
+    }
+
+    /// 替换网络配置路径（测试或安装期自定义配置）。
+    #[must_use]
+    pub fn with_network_settings(
+        mut self,
+        network: crate::network_config::NetworkSettings,
+    ) -> Self {
+        self.network = network;
+        self
     }
 }
 
@@ -135,6 +148,9 @@ pub async fn dispatch(state: Arc<HelperState>, request: Request) -> Response {
             get_system_metrics(&state, params, request_id).await
         }
         RpcRequest::GetNetworkInfo(params) => get_network_info(&state, params, request_id).await,
+        RpcRequest::NetworkConfigure(params) => network_configure(&state, params, request_id).await,
+        RpcRequest::NetworkConfirm(params) => network_confirm(&state, params, request_id),
+        RpcRequest::NetworkRollback(params) => network_rollback(&state, params, request_id).await,
         RpcRequest::GetServiceStatus(params) => {
             get_service_status(&state, params, request_id).await
         }
@@ -3252,14 +3268,150 @@ async fn get_network_info(
     _params: GetNetworkInfoParams,
     request_id: ovonas_common::ids::RequestId,
 ) -> Result<RpcResult, Problem> {
+    let settings = state.network.clone();
     run_blocking(
         state,
         request_id,
         "get_network_info",
-        crate::network::collect,
-        RpcResult::NetworkInfo,
+        move || crate::network::collect_with(&settings),
+        |info| RpcResult::NetworkInfo(Box::new(info)),
     )
     .await
+}
+
+async fn network_configure(
+    state: &HelperState,
+    params: ovonas_common::rpc::NetworkConfigureParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    use ovonas_common::rpc::{NETWORK_CONFIG_TARGET, OperationKind, network_config_digest};
+    let digest = network_config_digest(&params.config);
+    if let Err(error) = state.tickets.verify_and_consume(
+        &params.ticket.token,
+        OperationKind::NetworkManage,
+        NETWORK_CONFIG_TARGET,
+        &digest,
+        Utc::now(),
+    ) {
+        let problem = Problem::from(error);
+        audit_rpc(
+            state,
+            request_id,
+            "network_configure",
+            AuditOutcome::Denied,
+            Some(serde_json::json!({ "code": problem.code })),
+        );
+        return Err(problem);
+    }
+    match crate::network_config::configure(&state.network, state.executor.as_ref(), params.config)
+        .await
+    {
+        Ok(result) => {
+            audit_rpc(
+                state,
+                request_id,
+                "network_configure",
+                AuditOutcome::Success,
+                Some(serde_json::json!({
+                    "change_id": result.change_id,
+                    "expires_at": result.expires_at,
+                    "changed_interfaces": result.changed_interfaces,
+                })),
+            );
+            crate::network_config::schedule_rollback(
+                state.network.clone(),
+                state.executor.clone(),
+                result.change_id.clone(),
+                result.expires_at,
+            );
+            Ok(RpcResult::NetworkConfigured(result))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "network_configure",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+fn network_confirm(
+    state: &HelperState,
+    params: ovonas_common::rpc::NetworkConfirmParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    match crate::network_config::confirm(&state.network, &params.change_id) {
+        Ok(confirmed) => {
+            audit_rpc(
+                state,
+                request_id,
+                "network_confirm",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "change_id": params.change_id, "confirmed": confirmed })),
+            );
+            Ok(RpcResult::NetworkConfirmed(
+                ovonas_common::rpc::NetworkConfirmResult {
+                    change_id: params.change_id,
+                    confirmed,
+                },
+            ))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "network_confirm",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "change_id": params.change_id, "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
+}
+
+async fn network_rollback(
+    state: &HelperState,
+    params: ovonas_common::rpc::NetworkRollbackParams,
+    request_id: ovonas_common::ids::RequestId,
+) -> Result<RpcResult, Problem> {
+    match crate::network_config::rollback(
+        &state.network,
+        state.executor.as_ref(),
+        params.change_id.as_deref(),
+    )
+    .await
+    {
+        Ok(change_id) => {
+            let rolled_back = change_id.is_some();
+            audit_rpc(
+                state,
+                request_id,
+                "network_rollback",
+                AuditOutcome::Success,
+                Some(serde_json::json!({ "change_id": change_id, "rolled_back": rolled_back })),
+            );
+            Ok(RpcResult::NetworkRolledBack(
+                ovonas_common::rpc::NetworkRollbackResult {
+                    change_id,
+                    rolled_back,
+                },
+            ))
+        }
+        Err(problem) => {
+            audit_rpc(
+                state,
+                request_id,
+                "network_rollback",
+                AuditOutcome::Failure,
+                Some(serde_json::json!({ "code": problem.code })),
+            );
+            Err(problem)
+        }
+    }
 }
 
 async fn get_service_status(

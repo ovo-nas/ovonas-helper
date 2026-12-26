@@ -230,6 +230,7 @@ fn harness_with(host: FixtureHost, outputs: Vec<CommandOutput>) -> Harness {
             dir.path().join("subuid"),
             dir.path().join("subgid"),
         ),
+        network: Default::default(),
     });
     Harness {
         state,

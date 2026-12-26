@@ -48,6 +48,10 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "e2fsck",
     "smbcontrol",
     "smbpasswd",
+    "networkctl",
+    "resolvectl",
+    "systemctl",
+    "sysctl",
     "chpasswd",
     "useradd",
     "usermod",
@@ -178,6 +182,10 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "smartctl" => validate_smartctl(&spec.args),
         "e2fsck" => validate_e2fsck(&spec.args),
         "smbcontrol" => validate_smbcontrol(&spec.args),
+        "networkctl" => validate_networkctl(&spec.args),
+        "resolvectl" => validate_resolvectl(&spec.args),
+        "systemctl" => validate_systemctl(&spec.args),
+        "sysctl" => validate_sysctl(&spec.args),
         "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
         "chpasswd" => validate_chpasswd(&spec.args),
@@ -1646,6 +1654,62 @@ fn validate_smbcontrol(args: &[String]) -> Result<(), Problem> {
     Ok(())
 }
 
+fn validate_networkctl(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["reload"] => Ok(()),
+        ["reconfigure", iface] => validate_interface_name(iface),
+        _ => Err(rejected(
+            "networkctl 只允许 `reload` 或 `reconfigure <接口名>`",
+        )),
+    }
+}
+
+fn validate_resolvectl(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args == ["flush-caches"] {
+        Ok(())
+    } else {
+        Err(rejected("resolvectl 只允许 `flush-caches`"))
+    }
+}
+
+fn validate_systemctl(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args == ["restart", "systemd-resolved.service"] {
+        Ok(())
+    } else {
+        Err(rejected(
+            "systemctl 只允许 `restart systemd-resolved.service`",
+        ))
+    }
+}
+
+fn validate_sysctl(args: &[String]) -> Result<(), Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args == ["-p", "/etc/sysctl.d/90-ovonas-network-performance.conf"] {
+        Ok(())
+    } else {
+        Err(rejected(
+            "sysctl 只允许 `-p /etc/sysctl.d/90-ovonas-network-performance.conf`",
+        ))
+    }
+}
+
+fn validate_interface_name(name: &str) -> Result<(), Problem> {
+    ensure_no_control(name, 15, "网络接口名")?;
+    if name == "."
+        || name == ".."
+        || name.contains('/')
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return Err(rejected(format!("网络接口名不合法：{name}")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,7 +1721,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 25);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 29);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),

@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nix::unistd::{Gid, Group, Uid, User};
+use nix::unistd::{Uid, User};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{SmbApplyParams, SmbApplyResult, SmbPasswordResult, SmbShareSpec};
 use ovonas_storage::CommandSpec;
@@ -161,7 +161,11 @@ fn render(settings: &SmbSettings, shares: &[SmbShareSpec]) -> Result<String, Pro
         sanitize_token(&settings.workgroup)?
     ));
     out.push_str("   server string = ovoNAS\n");
-    out.push_str("   map to guest = Bad User\n");
+    // 只允许已认证的宿主机账号访问；禁止匿名/guest 映射，访问控制完全交给
+    // Linux 文件权限（个人 UUID 目录 0700，属主为该用户映射的 UID）。
+    out.push_str("   map to guest = Never\n");
+    out.push_str("   restrict anonymous = 2\n");
+    out.push_str("   access based share enum = yes\n");
     out.push_str("   load printers = no\n");
     out.push_str("   disable spoolss = yes\n");
     out.push('\n');
@@ -184,36 +188,13 @@ fn render(settings: &SmbSettings, shares: &[SmbShareSpec]) -> Result<String, Pro
             "   read only = {}\n",
             if share.read_only { "yes" } else { "no" }
         ));
-        out.push_str(&format!(
-            "   guest ok = {}\n",
-            if share.guest_ok { "yes" } else { "no" }
-        ));
+        out.push_str("   guest ok = no\n");
+        // 池根下可能有其他用户的 UUID 目录：隐藏当前用户不可读的条目，
+        // 同时由内核权限位（0700）阻止进入他人目录。
+        out.push_str("   hide unreadable = yes\n");
         if let Some(comment) = &share.comment {
             let comment = comment.replace(['\n', '\r'], " ");
             out.push_str(&format!("   comment = {comment}\n"));
-        }
-        let mut allowed = Vec::new();
-        for uid in &share.allowed_uids {
-            if let Ok(Some(user)) = User::from_uid(Uid::from_raw(*uid)) {
-                allowed.push(user.name);
-            }
-        }
-        for gid in &share.allowed_gids {
-            if let Ok(Some(group)) = Group::from_gid(Gid::from_raw(*gid)) {
-                allowed.push(format!("@{}", group.name));
-            }
-        }
-        if !allowed.is_empty() {
-            allowed.sort();
-            allowed.dedup();
-            out.push_str(&format!("   valid users = {}\n", allowed.join(" ")));
-        } else if share.guest_ok {
-            // 未限制用户且明确允许 guest：只允许 guest 访问。
-            out.push_str("   guest only = yes\n");
-        } else {
-            // 空授权列表默认拒绝所有已认证用户，避免变成“所有 Samba 账号可读”。
-            out.push_str("   valid users = __ovonas_no_access__\n");
-            out.push_str("   invalid users = *\n");
         }
         out.push('\n');
     }
@@ -266,17 +247,16 @@ mod tests {
             name: "media".to_owned(),
             path: "/srv/ovonas-data/media".to_owned(),
             read_only: true,
-            guest_ok: false,
-            allowed_uids: Vec::new(),
-            allowed_gids: Vec::new(),
             comment: Some("Movies".to_owned()),
         };
         let text = render(&settings, &[share]).expect("render");
         assert!(text.contains("[media]"));
         assert!(text.contains("read only = yes"));
         assert!(text.contains("path = /srv/ovonas-data/media"));
-        assert!(text.contains("valid users = __ovonas_no_access__"));
-        assert!(text.contains("invalid users = *"));
+        assert!(text.contains("map to guest = Never"));
+        assert!(text.contains("guest ok = no"));
+        assert!(text.contains("hide unreadable = yes"));
+        assert!(!text.contains("valid users ="));
         assert!(text.contains("[homes]\n   available = no"));
         assert!(text.contains("[printers]\n   available = no"));
         assert!(text.contains("[print$]\n   available = no"));

@@ -16,15 +16,16 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 | `commands.rs` | 命令白名单与参数校验、真实执行器（无 shell）；用户态 Podman 通过 `setpriv --init-groups` 切换目标用户 |
 | `audit.rs` | Helper 侧 JSON Lines/SQLite 审计 |
 | `config.rs` | `ConfigPatch` 白名单配置写回 |
+| `network.rs` / `network_config.rs` | 网络接口/网关/DNS 探测，systemd-networkd/resolved/sysctl 配置写回与 commit-confirm 回滚 |
 
 ## RPC 与安全
 
-- 74 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
+- 77 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
 - `SO_PEERCRED` 对端校验，`core_uid=0` fail-closed。
 - 危险存储操作必须携带一次性 HMAC 票据；Helper 独立重建计划并重算摘要后校验消费。
 - 文件 RPC 独立校验 identity 与路径；所有文件操作经 `CredentialGuard` 切换目标 UID/GID，不跟随符号链接。
 - Btrfs 在线扩容 `storage_btrfs_device_add`：校验挂载 UUID/filesystem=btrfs、新设备为干净整盘（非系统盘、无分区、无文件系统签名、未挂载/无 holders），再执行 `btrfs device add`。
-- 命令白名单包含 `chpasswd`（仅空参数）、`useradd`/`usermod`/`userdel`/`groupadd`/`groupmod`/`groupdel`（严格固定参数模板）、`smbpasswd`、`podman`（仅固定探针/日志/启停重启删除/rmi 模板）、`podman-compose`（仅 `--version` 与固定 `-p <项目> -f compose.yaml <up -d|start|stop|restart|down>` 模板）；不包含包管理器、Shell、任意 git/docker 控制命令。
+- 命令白名单包含 `networkctl`（仅 `reload` / `reconfigure <接口>`）、`resolvectl`（仅 `flush-caches`）、`systemctl`（仅 `restart systemd-resolved.service`）、`sysctl`（仅受管性能 drop-in）、`chpasswd`（仅空参数）、`useradd`/`usermod`/`userdel`/`groupadd`/`groupmod`/`groupdel`（严格固定参数模板）、`smbpasswd`、`podman`（仅固定探针/日志/启停重启删除/rmi 模板）、`podman-compose`（仅 `--version` 与固定 `-p <项目> -f compose.yaml <up -d|start|stop|restart|down>` 模板）；不包含包管理器、Shell、任意 git/docker 控制命令。
 - 用户态 Podman：`get_runtime_status` / `runtime_list_containers` / `runtime_container_logs` / `runtime_list_images` 按 `user_id` 解析映射 Linux 账号，以 `setpriv --init-groups` 执行；`runtime_container_action` 与 `runtime_image_remove` 必须携带绑定动作/对象 ID 的票据，且容器必须带 `ovonas.managed=true`；Helper 独立校验状态后执行固定模板并消费票据。删除 Linux 用户前先清理用户态容器与 `/var/lib/ovonas-runtime/<uid>`、`/run/ovonas-runtime/<uid>`。
 - 首次安装令牌：`setup_token_verify` 校验 root 0600 `/var/lib/ovonas/setup-token`。
 - 应用商店：`app_install` / `app_update` / `app_uninstall` 校验固定项目名、Compose 安全子集与 SHA-256，独立重算票据摘要后复用固定 Compose 模板；卸载只删应用项目目录与记录，保留命名卷。

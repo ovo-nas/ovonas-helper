@@ -55,13 +55,6 @@ const SPECS: &[Spec] = &[
         note: "缺少后无法启用 SMB 共享",
     },
     Spec {
-        capability: "nfs",
-        program: "exportfs",
-        class: DependencyClass::Optional,
-        version_args: &["-V"],
-        note: "缺少后无法启用 NFS 共享",
-    },
-    Spec {
         capability: "podman",
         program: "podman",
         class: DependencyClass::Recommended,
@@ -332,7 +325,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Apt, "btrfs") => &["btrfs-progs"],
         (PackageManager::Apt, "smartctl") => &["smartmontools"],
         (PackageManager::Apt, "smb") => &["samba"],
-        (PackageManager::Apt, "nfs") => &["nfs-kernel-server"],
         (PackageManager::Apt, "podman") => &["podman"],
         (PackageManager::Apt, "compose") => &["podman-compose"],
         (PackageManager::Apt, "rootless") => &["util-linux"],
@@ -341,7 +333,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Dnf, "btrfs") => &["btrfs-progs"],
         (PackageManager::Dnf, "smartctl") => &["smartmontools"],
         (PackageManager::Dnf, "smb") => &["samba"],
-        (PackageManager::Dnf, "nfs") => &["nfs-utils"],
         (PackageManager::Dnf, "podman") => &["podman"],
         (PackageManager::Dnf, "compose") => &["podman-compose"],
         (PackageManager::Dnf, "rootless") => &["util-linux"],
@@ -350,7 +341,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Pacman, "btrfs") => &["btrfs-progs"],
         (PackageManager::Pacman, "smartctl") => &["smartmontools"],
         (PackageManager::Pacman, "smb") => &["samba"],
-        (PackageManager::Pacman, "nfs") => &["nfs-utils"],
         (PackageManager::Pacman, "podman") => &["podman"],
         (PackageManager::Pacman, "compose") => &["podman-compose"],
         (PackageManager::Pacman, "rootless") => &["util-linux"],
@@ -359,7 +349,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Zypper, "btrfs") => &["btrfsprogs"],
         (PackageManager::Zypper, "smartctl") => &["smartmontools"],
         (PackageManager::Zypper, "smb") => &["samba"],
-        (PackageManager::Zypper, "nfs") => &["nfs-kernel-server"],
         (PackageManager::Zypper, "podman") => &["podman"],
         (PackageManager::Zypper, "compose") => &["podman-compose"],
         (PackageManager::Zypper, "rootless") => &["util-linux"],
@@ -368,7 +357,6 @@ pub fn packages_for(manager: Option<PackageManager>, capability: &str) -> Vec<&'
         (PackageManager::Apk, "btrfs") => &["btrfs-progs"],
         (PackageManager::Apk, "smartctl") => &["smartmontools"],
         (PackageManager::Apk, "smb") => &["samba"],
-        (PackageManager::Apk, "nfs") => &["nfs-utils"],
         (PackageManager::Apk, "podman") => &["podman"],
         (PackageManager::Apk, "compose") => &["podman-compose"],
         (PackageManager::Apk, "rootless") => &["util-linux"],
@@ -479,10 +467,10 @@ mod tests {
     }
 
     #[test]
-    fn fedora_uses_dnf_and_nfs_utils() {
+    fn fedora_uses_dnf_and_samba() {
         let distro = parse_os_release("ID=fedora\nPRETTY_NAME=\"Fedora 41\"\n");
-        let packages = packages_for(package_manager(&distro), "nfs");
-        assert_eq!(packages, vec!["nfs-utils"]);
+        let packages = packages_for(package_manager(&distro), "smb");
+        assert_eq!(packages, vec!["samba"]);
     }
 
     #[test]

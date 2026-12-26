@@ -17,7 +17,6 @@ pub mod identity;
 pub mod metrics;
 pub mod network;
 pub mod network_config;
-pub mod nfs;
 pub mod paths;
 pub mod policy;
 pub mod runtime;

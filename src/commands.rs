@@ -59,7 +59,6 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "groupadd",
     "groupmod",
     "groupdel",
-    "exportfs",
     "podman",
     "podman-compose",
     "cp",
@@ -186,7 +185,6 @@ pub fn validate_command(spec: &CommandSpec) -> Result<(), Problem> {
         "resolvectl" => validate_resolvectl(&spec.args),
         "systemctl" => validate_systemctl(&spec.args),
         "sysctl" => validate_sysctl(&spec.args),
-        "exportfs" => validate_exportfs(&spec.args),
         "smbpasswd" => validate_smbpasswd(&spec.args),
         "chpasswd" => validate_chpasswd(&spec.args),
         "useradd" => validate_useradd(&spec.args),
@@ -1635,14 +1633,6 @@ fn validate_smbpasswd(args: &[String]) -> Result<(), Problem> {
     Ok(())
 }
 
-fn validate_exportfs(args: &[String]) -> Result<(), Problem> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args != ["-ra"] && args != ["-r"] {
-        return Err(rejected("exportfs 只允许 `exportfs -ra` 或 `exportfs -r`"));
-    }
-    Ok(())
-}
-
 fn validate_smbcontrol(args: &[String]) -> Result<(), Problem> {
     const ALLOWED: &[&str] = &["reload-config"];
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1721,7 +1711,7 @@ mod tests {
     #[test]
     fn allowed_programs_are_exactly_the_documented_whitelist() {
         // 白名单必须与文档一致；新增程序需要同时改 ADR / 审计说明。
-        assert_eq!(ALLOWED_PROGRAMS.len(), 29);
+        assert_eq!(ALLOWED_PROGRAMS.len(), 28);
         for program in ["sh", "bash", "dd", "blkdiscard", "sgdisk", "parted"] {
             assert!(
                 !ALLOWED_PROGRAMS.contains(&program),

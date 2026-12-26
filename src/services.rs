@@ -15,7 +15,6 @@ pub const ALLOWED_UNITS: &[(&str, &str)] = &[
     ("ovonas-helper.socket", "ovonas-helper.socket"),
     ("ovonas-helper", "ovonas-helper.service"),
     ("smbd", "smbd.service"),
-    ("nfs-server", "nfs-server.service"),
     ("systemd-networkd", "systemd-networkd.service"),
     ("systemd-resolved", "systemd-resolved.service"),
 ];
@@ -171,7 +170,6 @@ mod tests {
         assert_eq!(canonical_unit("smbd"), Some("smbd"));
         assert_eq!(canonical_unit("smbd.service"), Some("smbd"));
         assert_eq!(canonical_unit("ovonas-core"), Some("ovonas-core"));
-        assert_eq!(canonical_unit("nfs-server.service"), Some("nfs-server"));
         assert_eq!(canonical_unit("sshd"), None);
         assert_eq!(canonical_unit("../../etc/passwd"), None);
     }

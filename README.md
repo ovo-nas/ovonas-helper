@@ -9,7 +9,7 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 | `service.rs` | RPC 分发、票据校验、计划执行、审计 |
 | `storage/` | 设备/计划执行、系统盘锁定、挂载/卸载/Scrub/销毁/擦除、Btrfs UUID 解析与在线扩容 |
 | `files.rs` | 路径安全校验、`openat` 文件读写会话、上传租约、路径锁、回收站与永久删除 |
-| `smb.rs` / `nfs.rs` | 生成 Samba include / NFS exports，调用 `smbcontrol` / `exportfs`；`smbpasswd` 密码同步 |
+| `smb.rs` | 生成 Samba include，调用 `smbcontrol`；`smbpasswd` 密码同步 |
 | `identity.rs` | ovoNAS user_id ↔ 宿主机 UID/GID 映射（持久化、权限校验） |
 | `runtime.rs` | 用户态（rootless）Podman：按映射 UID/GID 准备隔离目录与 subuid/subgid、状态/容器/镜像探测、日志、固定模板启停重启删除、Compose 项目、应用商店安全子集部署、用户删除清理 |
 | `dependencies.rs` | 依赖能力只读探测与发行版包名提示 |
@@ -20,7 +20,7 @@ ovoNAS Root Helper：以 root 运行的特权执行服务，只接受白名单 R
 
 ## RPC 与安全
 
-- 77 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
+- 76 个白名单方法（完整列表见 `crates/ovonas-common/src/rpc.rs` 与 `docs/architecture.md`）。
 - `SO_PEERCRED` 对端校验，`core_uid=0` fail-closed。
 - 危险存储操作必须携带一次性 HMAC 票据；Helper 独立重建计划并重算摘要后校验消费。
 - 文件 RPC 独立校验 identity 与路径；所有文件操作经 `CredentialGuard` 切换目标 UID/GID，不跟随符号链接。

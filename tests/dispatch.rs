@@ -27,7 +27,6 @@ fn state(dir: &std::path::Path) -> Arc<HelperState> {
         files: Arc::new(ovonas_helper::files::FileSessions::default()),
         identity: Arc::new(ovonas_helper::identity::IdentityMap::in_memory()),
         smb: ovonas_helper::smb::SmbSettings::default(),
-        nfs: ovonas_helper::nfs::NfsSettings::default(),
         config_path: dir.join("config.toml"),
         runtime: ovonas_helper::runtime::RuntimeSettings::new(
             dir.join("runtime-state"),
@@ -158,7 +157,6 @@ fn locked_state_with(max_failures: u32, dir: &std::path::Path) -> Arc<HelperStat
         files: Arc::new(ovonas_helper::files::FileSessions::default()),
         identity: Arc::new(ovonas_helper::identity::IdentityMap::in_memory()),
         smb: ovonas_helper::smb::SmbSettings::default(),
-        nfs: ovonas_helper::nfs::NfsSettings::default(),
         config_path: dir.join("config.toml"),
         runtime: ovonas_helper::runtime::RuntimeSettings::new(
             dir.join("runtime-state"),
